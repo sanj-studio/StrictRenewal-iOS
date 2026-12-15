@@ -1,0 +1,11 @@
+.DS_Store
+.build/
+.swiftpm/
+DerivedData/
+*.xcarchive
+*.ipa
+*.p12
+*.mobileprovision
+*.session
+Releases/
+Config/Signing.xcconfig
