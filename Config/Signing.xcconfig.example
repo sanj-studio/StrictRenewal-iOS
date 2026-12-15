@@ -1,0 +1,7 @@
+// Copy this file to Config/Signing.xcconfig (gitignored) or pass overrides via xcodebuild.
+// Never commit your personal Team ID, Bundle ID, or provisioning profile names.
+
+SR_DEVELOPMENT_TEAM = YOUR_TEAM_ID
+SR_PRODUCT_BUNDLE_ID = com.sanjstudio.strictrenewal
+SR_CODE_SIGN_STYLE = Automatic
+SR_PROVISIONING_PROFILE_SPECIFIER =
