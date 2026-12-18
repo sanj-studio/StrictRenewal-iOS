@@ -7,7 +7,7 @@
 <p align="center">
   <a href="README.md">English</a> ·
   <a href="#首次安装教程">安装教程</a> ·
-  <a href="#localdevvpn-配置与使用说明">LocalDevVPN 配置</a> ·
+  <a href="#localdevvpn-配置与替代方案说明">LocalDevVPN 配置</a> ·
   <a href="#已验证范围与已知限制">已验证范围</a>
 </p>
 
@@ -18,7 +18,7 @@
 - **Mac 关机独立续签**：首次安装后，无需连接电脑，直接在 iPhone 上完成应用续签。
 - **仅更新描述文件**：通过 Apple 开发者接口申请新描述文件并经由 `LocalDevVPN` 本地安装，完整保留原应用的 Team ID、Bundle ID、App Groups、Keychain Sharing 及全部应用数据。
 - **真实应用名称与图标**：直接通过本机设备接口读取已安装应用的 `CFBundleDisplayName` / `CFBundleName`（`installation_proxy`）与真实桌面图标（`springboard_services`），并支持在详情页自定义外观。
-- **动态应用与扩展发现**：自动识别本机已安装的开发签名主应用及其附属扩展（如键盘扩展、Widget 等）。首页保持简洁隐藏扩展细节，详情页可查看全部扩展，续签时自动同步处理主应用与全部扩展。
+- **应用与扩展识别**会将描述文件与已安装应用逐一匹配。仅有残留描述文件的应用不会出现在续签列表中。扩展显示在主应用详情页，随主应用一起续签。
 - **单独续签与一键全部续签**：支持单个应用续签及一键全部续签，提供实时进度反馈与安装后有效期回读校验。
 - **原开发身份安全复用**：仅从本机钥匙串读取并复用已有开发证书与私钥（禁止云端同步），绝不自动创建、吊销或替换证书。
 - **原生 iOS 界面**：简洁的原生 SwiftUI 双标签页（续签 / 设置），支持设置页即时切换界面语言（`跟随系统 / System`、`English`、`简体中文`，不支持的系统语言默认英文）、系统深色模式、本地到期提醒、`LocalDevVPN` 一键跳转与返回自动重扫，以及脱敏诊断日志（最多保留 200 条且不超过 7 天）。
@@ -63,7 +63,7 @@
 > **LocalDevVPN 下架说明与替代方案评估**：Apple 已将 **LocalDevVPN**（`jkcoxson/LocalDevVPN`）从 App Store 下架。
 > - **曾下载过该应用**：仍可在 **App Store → 右上角头像 → App / 已购项目** 中重新下载。
 > - **拥有付费开发者账号**：可从 `jkcoxson/LocalDevVPN` 源码或 GitHub Actions 自行编译签名安装。
-> - **WireGuard（`Loopback.conf`）兼容性评估（iOS 26.2 暂未实机验证）**：`Minimuxer` 底层（`DeviceConnectionManager`）通用扫描 IPv4 `utun` 网卡，并未硬编码绑定 LocalDevVPN；但 App Store 版 **WireGuard** 本身不包含 `LocalDevVPN`/`StosVPN` 的内嵌用户态回环转发栈，在 iOS 17.4+ 上存在仅限 Wi-Fi、蜂窝网络易失败等限制，且 **尚未在 iOS 26.2 真机完成实测验证**，因此本仓库暂不将其列为已验证方案。
+> - **WireGuard 实验选项**。在设置中导出 `StrictRenewal-Loopback.conf`，导入 WireGuard 并开启隧道，再返回 Strict Renewal。配置使用 Minimuxer 的公开测试密钥，端点为 `127.0.0.1:51820`。这些密钥仅供本机回环使用，切勿用于私人 VPN。
 > - **其他社区隧道工具**：如 **StikDebug**、**StosVPN**（可用性随 App Store 地区及审核策略变化，常见于 `SideStore` / `SideInstaller` / `iLoaderX` 生态），目前本仓库仅在 iOS 26.2 真机上完整验证过 **LocalDevVPN**。
 
 1. 打开 **设置** → **设备配对与 LocalDevVPN** → **导入配对文件 (.mobiledevicepairing)**，选择您的设备配对文件（工具会先校验 plist 结构再保存）。
@@ -87,15 +87,16 @@
 
 ## 已验证范围与已知限制
 
-- **已在 iPhone 17 Pro Max（iOS 26.2）实机通过**：
+- **0.8.7（0807）** 在 iOS 26.2 的 Wi-Fi 环境下通过了真机扫描验证，能过滤残留描述文件并将键盘扩展归入主应用。蜂窝网络下也会尝试检测隧道。纯蜂窝扫描和本版完整续签仍待真机验证。
+- **此前版本在 iPhone 17 Pro Max（iOS 26.2）上的验证结果**
   - Apple Account SRP + 短信双重认证登录及冷启动会话复用（`client_info_sync` HTTP 200）。
   - 连续冷启动原开发签名身份安全复用。
   - 动态识别 3 个主应用及键盘扩展，真实读取 `CFBundleDisplayName` / `CFBundleName` 与 `springboard_services` 图标（`3/3`）。
   - 手机独立单个应用续签及安装后有效期回读校验。
   - 诊断日志清空与 `LocalDevVPN` 未连接状态识别（`NoVPN` / `DeviceEndpointNotInitialized`）。
 - **待真机完整回归项**：
-  - `0.8.3` 版本在 `LocalDevVPN` 开启状态下的「一键全部续签」全量实机点击回归（底层与已验证通过的 `renewApp` 共用 `ProfileRenewalEngine`）。
-- **运行前提**：向 Apple 申请描述文件需正常联网，本地写入描述文件需保持 `LocalDevVPN` 连接。
+  - 在真机上验证本版的 WireGuard 本地回环和「一键全部续签」。
+- **网络要求**。向 Apple 申请描述文件需要联网，安装描述文件需要可用的本地设备隧道。此前已验证 LocalDevVPN。
 
 ## 开源许可与第三方声明
 

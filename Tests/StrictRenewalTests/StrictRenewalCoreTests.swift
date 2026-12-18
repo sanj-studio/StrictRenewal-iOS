@@ -136,6 +136,7 @@ struct StrictRenewalCoreTests {
 
         let discovered = LocalDeviceManager.discoverTargets(
             from: profiles,
+            installedApps: [InstalledApplication(bundleID: "com.custom.alpha", extensions: ["com.custom.alpha.keyboard"]), InstalledApplication(bundleID: "com.custom.self", displayName: "Strict Renewal")],
             teamID: team,
             certificateSHA256: certHash,
             deviceUDID: udid,
@@ -177,17 +178,100 @@ struct StrictRenewalCoreTests {
 
         let discovered = LocalDeviceManager.discoverTargets(
             from: profiles,
+            installedApps: [InstalledApplication(bundleID: "com.custom.demo", displayName: "Demo App"), InstalledApplication(bundleID: "com.custom.self", displayName: "Strict Renewal")],
             teamID: team,
             certificateSHA256: certHash,
             deviceUDID: udid,
-            selfBundleID: "com.custom.self",
-            portalAppNames: ["com.custom.demo": "Demo App"],
-            selfDisplayName: "Strict Renewal"
+            selfBundleID: "com.custom.self"
         )
         #expect(discovered.count == 2)
         #expect(discovered[0].displayName == "Demo App")
         #expect(discovered[0].profileExpiration == now.addingTimeInterval(86_400))
         #expect(discovered[1].displayName == "Strict Renewal")
+    }
+
+    @Test func profileOnlyAppsAndUninstalledExtensionsAreExcluded() throws {
+        let now = Date()
+        let ids = ["example.host", "example.host.keyboard", "example.host.stale", "example.host.other", "example.orphan"]
+        let profiles = ids.map { id in
+            InstalledProfileSnapshot(
+                uuid: id, name: "App", bundleID: id, teamID: "TEAM",
+                creationDate: now, expirationDate: now.addingTimeInterval(3600),
+                deviceUDIDs: ["DEVICE"], certificateSHA256s: ["cert"],
+                keychainAccessGroups: [], applicationGroups: [], rawData: Data()
+            )
+        }
+        let catalog = [
+            InstalledApplication(bundleID: "example.host", extensions: ["example.host.keyboard"]),
+            InstalledApplication(bundleID: "example.host.other")
+        ]
+        let apps = LocalDeviceManager.discoverTargets(
+            from: profiles, installedApps: catalog, teamID: "TEAM",
+            certificateSHA256: "cert", deviceUDID: "DEVICE", selfBundleID: nil
+        )
+        #expect(apps.map(\.bundleID) == ["example.host", "example.host.other"])
+        #expect(apps[0].displayName == "example.host")
+        #expect(apps[0].extensions.map(\.bundleID) == ["example.host.keyboard"])
+        #expect(apps[1].extensions.isEmpty)
+        #expect(LocalDeviceManager.discoverTargets(
+            from: profiles, installedApps: [], teamID: "TEAM",
+            certificateSHA256: "cert", deviceUDID: "DEVICE", selfBundleID: nil
+        ).isEmpty)
+    }
+
+    @Test func installationProxyMetadataDistinguishesPluginsAndPlaceholders() throws {
+        let records: [[String: Any]] = [
+            ["CFBundleIdentifier": "example.host", "CFBundleDisplayName": "Host",
+             "Path": "/Applications/Host.app", "PlugInKitPlugins": [
+                "example.host.keyboard": ["CFBundleIdentifier": "example.host.keyboard"]
+             ]],
+            ["CFBundleIdentifier": "example.host.separate", "Path": "/Applications/Separate.app"],
+            ["CFBundleIdentifier": "example.host.placeholder", "IsPlaceholder": true],
+            ["CFBundleIdentifier": "example.host.orphan", "CFBundlePackageType": "XPC!",
+             "Path": "/Applications/Missing.app/PlugIns/Orphan.appex"]
+        ]
+        let encoded = try records.map { try PropertyListSerialization.data(fromPropertyList: $0, format: .binary, options: 0) }
+        let apps = try LocalDeviceManager.parseInstalledApplications(encoded)
+        #expect(apps.map(\.bundleID).sorted() == ["example.host", "example.host.separate"])
+        #expect(apps.first(where: { $0.bundleID == "example.host" })?.extensions == ["example.host.keyboard"])
+        #expect(throws: LocalDeviceError.self) {
+            try LocalDeviceManager.parseInstalledApplications([Data("invalid".utf8)])
+        }
+    }
+
+    @Test func nestedProfileRequiresPositiveContainerProbe() async throws {
+        let mains = [InstalledApplication(bundleID: "example.host"), InstalledApplication(bundleID: "example.host.other")]
+        let ids: Set<String> = ["example.host.keyboard", "example.host.stale", "example.orphan", "example.host.other.widget"]
+        let confirmed = try await LocalDeviceManager.confirmNestedExtensions(in: mains, profileBundleIDs: ids) { id in
+            id == "example.host.keyboard" || id == "example.host.other.widget"
+        }
+        #expect(confirmed[0].extensions == ["example.host.keyboard"])
+        #expect(confirmed[1].extensions == ["example.host.other.widget"])
+        await #expect(throws: LocalDeviceError.self) {
+            try await LocalDeviceManager.confirmNestedExtensions(in: mains, profileBundleIDs: ids) { _ in
+                throw LocalDeviceError.inventoryUnavailable
+            }
+        }
+    }
+
+    @Test func staleInventoryCannotAuthorizeRenewalAfterNetworkSwitch() {
+        var verification = InventoryVerification()
+        verification.invalidate()
+        let wifi = verification.generation
+        let wifiConfirmed = verification.confirm(generation: wifi)
+        #expect(wifiConfirmed)
+        #expect(verification.isVerified)
+        verification.invalidate()
+        let cellular = verification.generation
+        #expect(!verification.isVerified)
+        let staleConfirmed = verification.confirm(generation: wifi)
+        #expect(!staleConfirmed)
+        #expect(!verification.isVerified)
+        let cellularConfirmed = verification.confirm(generation: cellular)
+        #expect(cellularConfirmed)
+        #expect(verification.isVerified)
+        verification.invalidate()
+        #expect(!verification.isVerified)
     }
 
     @Test func diagnosticLogPrunesOldAndExcessEventsAndClearsCleanly() async throws {
@@ -316,5 +400,17 @@ struct StrictRenewalCoreTests {
         CoreL10n.currentLanguage = .chinese
         #expect(CoreL10n.isChinese)
         #expect(CoreL10n.tr("中文", "English") == "中文")
+    }
+
+    @Test func wireGuardLoopbackConfigTargetsOnlyLoopbackPeerAndExportsCleanly() throws {
+        #expect(WireGuardLoopbackConfig.content.contains("AllowedIPs = 10.7.0.1/32"))
+        #expect(!WireGuardLoopbackConfig.content.contains("0.0.0.0/0"))
+        #expect(WireGuardLoopbackConfig.content.contains("Endpoint = 127.0.0.1:51820"))
+
+        let exportedURL = try #require(WireGuardLoopbackConfig.exportTemporaryFileURL())
+        defer { try? FileManager.default.removeItem(at: exportedURL) }
+        #expect(exportedURL.lastPathComponent == "StrictRenewal-Loopback.conf")
+        let readBack = try String(contentsOf: exportedURL, encoding: .utf8)
+        #expect(readBack == WireGuardLoopbackConfig.content)
     }
 }

@@ -7,6 +7,8 @@ import UserNotifications
     static let leadHoursKey = "strictRenewal.reminder.leadHours"
     private static let notificationIdentifier = "strictRenewal.expiration.reminder"
 
+    private var scheduleGeneration = 0
+
     var isEnabled: Bool {
         get { UserDefaults.standard.bool(forKey: Self.enabledKey) }
         set { UserDefaults.standard.set(newValue, forKey: Self.enabledKey) }
@@ -20,12 +22,19 @@ import UserNotifications
         set { UserDefaults.standard.set(newValue, forKey: Self.leadHoursKey) }
     }
 
+    func cancelSchedule() {
+        scheduleGeneration += 1
+        UNUserNotificationCenter.current().removePendingNotificationRequests(withIdentifiers: [Self.notificationIdentifier])
+    }
+
     func updateSchedule(for apps: [ManagedAppTarget]) async -> String {
         let center = UNUserNotificationCenter.current()
-        center.removePendingNotificationRequests(withIdentifiers: [Self.notificationIdentifier])
+        cancelSchedule()
+        let generation = scheduleGeneration
         guard isEnabled else { return CoreL10n.tr("已关闭到期提醒", "Expiration reminders disabled") }
 
         let granted = (try? await center.requestAuthorization(options: [.alert, .sound])) ?? false
+        guard generation == scheduleGeneration else { return CoreL10n.tr("扫描结果待核实", "Inventory verification pending") }
         guard granted else { return CoreL10n.tr("未获得系统通知权限", "Notification permission denied") }
 
         let allExpirations: [(String, Date)] = apps.flatMap { app in
@@ -54,6 +63,10 @@ import UserNotifications
         let trigger = UNCalendarNotificationTrigger(dateMatching: components, repeats: false)
         let request = UNNotificationRequest(identifier: Self.notificationIdentifier, content: content, trigger: trigger)
         try? await center.add(request)
+        if generation != scheduleGeneration {
+            center.removePendingNotificationRequests(withIdentifiers: [Self.notificationIdentifier])
+            return CoreL10n.tr("扫描结果待核实", "Inventory verification pending")
+        }
         return CoreL10n.tr(
             "已设置提醒：\(triggerDate.formatted(date: .abbreviated, time: .shortened))",
             "Reminder scheduled: \(triggerDate.formatted(date: .abbreviated, time: .shortened))"

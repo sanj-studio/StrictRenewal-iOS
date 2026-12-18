@@ -106,6 +106,7 @@ public protocol MinimuxerAPI: AnyObject {
     func afcReadFile(bundleId: String, path: String) async throws -> Data
     func afcGetFileInfo(bundleId: String, path: String) async throws -> (isDirectory: Bool, fileSize: Int64)
 
+    func fetchInstalledApplicationMetadata() async throws -> [Data]
     func fetchAppDisplayNames(bundleIds: [String]) async throws -> [String: String]
     func fetchAppIconPNGData(bundleId: String) async throws -> Data
 }
@@ -253,6 +254,7 @@ public protocol EMProxyAPI: AnyObject, Sendable {
     func start(host: String, port: UInt16) async throws
     func setHandshakeClient(host: String, port: UInt16, enabled: Bool)
     func stop() async throws
+    func retryHandshake() async
 }
 
 public extension EMProxyAPI {

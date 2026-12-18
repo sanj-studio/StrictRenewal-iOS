@@ -125,20 +125,17 @@ final internal class MinimuxerImpl: MinimuxerAPI {
             return .failure(.notStarted("Minimuxer has not been started"))
         }
 
-        // check connection status first
-        if withNetworkCheck && !(
-            self.network.isWifiSatisfied   /* ||
-            self.network.isWiredSatisfied     ||
-            self.network.isUsbSatisfied       ||
-            self.network.isBridgeSatisfied */
-        ){
-            debugLog("[minimuxer] minimuxer not ready: no network connection")
-            return .failure(.noConnection("No wifi interface satisfied"))
-        }
-
-        // check connection mode
         let connectionMode = await getConnectionMode()
         let net = self.network
+        // The active VPN peer may be reachable on cellular or a local-only route.
+        // All subsequent tunnel, TCP and authenticated device checks still apply.
+        if withNetworkCheck && !NetworkPathPolicy.allowsDeviceProbe(
+            status: net.pathStatus, localVPN: connectionMode == .localVPN, tunnelPresent: net.isUTunAvailable
+        ) {
+            return .failure(.noConnection("No usable network path"))
+        }
+
+        await net.refreshEndpoint()
 
         switch connectionMode {
             case .notConfigured:
@@ -148,7 +145,7 @@ final internal class MinimuxerImpl: MinimuxerAPI {
                 let uTunPresent = net.isUTunAvailable
                 if !uTunPresent {
                     debugLog("[minimuxer] minimuxer not ready: no utun interface found")
-                    return .failure(.noVPN("No utun interface detected — LocalDevVPN is not connected"))
+                    return .failure(.noVPN("No utun interface detected — local VPN is not connected"))
                 }
 
                 // check iKEv2 too if in lockdown mode and ios >= 26.4
@@ -192,7 +189,7 @@ final internal class MinimuxerImpl: MinimuxerAPI {
             switch connectionMode {
             case .localVPN:
                 debugLog("[minimuxer] minimuxer not ready: failed to connect to tunnel peer IP")
-                return .failure(.invalidVPN("VPN tunnel iface is up and tunnel peer IP \(deviceIp) is known, but TCP port poll failed — device may be unreachable on this interface"))
+                return .failure(.notReachable("VPN tunnel iface is up and tunnel peer IP \(deviceIp) is known, but TCP port poll failed — device may be unreachable on this interface"))
             case .remoteServer:
                 debugLog("[minimuxer] minimuxer not ready: failed to connect to remote endpoint IP \(deviceIp)")
                 return .failure(.notReachable("Remote endpoint \(deviceIp) is configured, but TCP port poll failed — target device is unreachable"))
@@ -249,7 +246,10 @@ final internal class MinimuxerImpl: MinimuxerAPI {
         } catch let err as DeviceGatewayError {
             if err.code == .connectionFailed,
                err.reason.lowercased().contains("broken pipe") || err.reason.lowercased().contains("brokenpipe") {
-                throw MinimuxerError.noVPN("VPN tunnel connection severed \(context). Cause: \(err.reason)")
+                if await getConnectionMode() == .localVPN && !network.isUTunAvailable {
+                    throw MinimuxerError.noVPN("VPN tunnel disconnected \(context)")
+                }
+                throw MinimuxerError.notReachable("Device connection interrupted \(context)")
             }
             return fallback
         } catch {
@@ -511,6 +511,12 @@ final internal class MinimuxerImpl: MinimuxerAPI {
     func afcGetFileInfo(bundleId: String, path: String) async throws -> (isDirectory: Bool, fileSize: Int64) {
         try await matchingPriority {
             try await self.gateway.afcGetFileInfo(bundleId: bundleId, path: path)
+        }
+    }
+
+    func fetchInstalledApplicationMetadata() async throws -> [Data] {
+        try await matchingPriority {
+            try await self.gateway.fetchInstalledApplicationMetadata()
         }
     }
 

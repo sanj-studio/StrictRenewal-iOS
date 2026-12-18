@@ -1,4 +1,5 @@
 import Foundation
+import Network
 import Observation
 import SideSign
 import StrictRenewalCore
@@ -50,9 +51,46 @@ enum DeviceConnectionState: Equatable {
     private(set) var deviceConnectionState: DeviceConnectionState = .unknown
     private(set) var deviceUDID: String?
     private(set) var installedProfiles: [InstalledProfileSnapshot] = []
-    private(set) var discoveredApps: [ManagedAppTarget] = []
+    private(set) var discoveredApps: [ManagedAppTarget] = {
+        guard let data = UserDefaults.standard.data(forKey: "strictRenewal.lastVerifiedApps.v1") else { return [] }
+        return (try? JSONDecoder().decode([ManagedAppTarget].self, from: data)) ?? []
+    }()
     private(set) var appIconImages: [String: Data] = [:]
-    private(set) var deviceDisplayNames: [String: String] = [:]
+    private var installedAppInventory: [InstalledApplication] = []
+    private var scanInProgress = false
+    private var inventoryVerification = InventoryVerification()
+    private var scanPending = false
+    private var deviceForeground = true
+    private let networkMonitor = NWPathMonitor()
+    private var networkMonitorStarted = false
+
+    var canRenewConfirmedApps: Bool {
+        if case .connected = deviceConnectionState { return inventoryVerification.isVerified && !busy && !discoveredApps.isEmpty }
+        return false
+    }
+
+    private func requestDeviceRescan() {
+        inventoryVerification.invalidate()
+        deviceConnectionState = .unknown
+        scanPending = true
+        reminderManager.cancelSchedule()
+        guard deviceForeground, !busy, loadedIdentity != nil, hasPairingFile else { return }
+        Task { await scanLocalDeviceApps() }
+    }
+
+    func setDeviceForeground(_ foreground: Bool) {
+        deviceForeground = foreground
+        if foreground { requestDeviceRescan() }
+    }
+
+    private func startDeviceNetworkMonitor() {
+        guard !networkMonitorStarted else { return }
+        networkMonitorStarted = true
+        networkMonitor.pathUpdateHandler = { [weak self] _ in
+            Task { @MainActor in self?.requestDeviceRescan() }
+        }
+        networkMonitor.start(queue: DispatchQueue(label: "strictRenewal.deviceNetwork"))
+    }
     private(set) var customAppNames: [String: String] = UserDefaults.standard.dictionary(forKey: "strictRenewal.customAppNames") as? [String: String] ?? [:]
     private(set) var customAppSymbols: [String: String] = UserDefaults.standard.dictionary(forKey: "strictRenewal.customAppSymbols") as? [String: String] ?? [:]
     private(set) var renewalReports: [AppRenewalReport] = []
@@ -77,7 +115,7 @@ enum DeviceConnectionState: Equatable {
     }()
 
     private var currentBundleID: String {
-        Bundle.main.bundleIdentifier ?? "com.sanjstudio.strictrenewal"
+        Bundle.main.bundleIdentifier ?? ""
     }
 
     var appVersionDisplay: String {
@@ -106,6 +144,7 @@ enum DeviceConnectionState: Equatable {
         refreshPairingFilePresence()
         checkStoredIdentity()
         await restorePersistedSession()
+        startDeviceNetworkMonitor()
         Task { [weak self] in
             await self?.scanLocalDeviceApps()
         }
@@ -332,85 +371,90 @@ enum DeviceConnectionState: Equatable {
     }
 
     func scanLocalDeviceApps() async {
-        guard let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first else {
-            deviceStatus = CoreL10n.tr("无法访问 Documents 目录", "Unable to access Documents directory")
+        guard !scanInProgress else { return }
+        guard let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first,
+              let identity = loadedIdentity else {
+            deviceConnectionState = .unknown
             return
         }
-        guard let identity = loadedIdentity else {
-            deviceStatus = CoreL10n.tr("请先确认原开发签名身份可用", "Signing identity not ready")
-            return
-        }
+        let wasBusy = busy
+        scanInProgress = true
+        scanPending = false
+        inventoryVerification.invalidate()
+        let generation = inventoryVerification.generation
         busy = true
         deviceConnectionState = .scanning
-        defer { busy = false }
+        defer {
+            scanInProgress = false
+            busy = wasBusy
+            if scanPending && deviceForeground && !wasBusy {
+                Task { await scanLocalDeviceApps() }
+            }
+        }
         do {
             let udid = try await deviceManager.ensureConnected(documentsDirectory: docs)
             let profiles = try await deviceManager.readInstalledProfiles(documentsDirectory: docs)
+            guard let teamID = profiles.first(where: {
+                      $0.bundleID == currentBundleID && $0.deviceUDIDs.contains(udid)
+                          && $0.certificateSHA256s.contains(identity.certificateSHA256.lowercased())
+                  })?.teamID else {
+                throw LocalDeviceError.inventoryUnavailable
+            }
+            let profileIDs = LocalDeviceManager.matchingProfileIDs(profiles, teamID: teamID,
+                certificateSHA256: identity.certificateSHA256, deviceUDID: udid)
+            let inventory = try await deviceManager.readInstalledApplications(documentsDirectory: docs, profileBundleIDs: profileIDs)
+            // Our own running app must be included in a complete inventory.
+            guard inventory.contains(where: { $0.bundleID == currentBundleID }) else {
+                throw LocalDeviceError.inventoryUnavailable
+            }
+            let targets = LocalDeviceManager.discoverTargets(
+                from: profiles, installedApps: inventory,
+                teamID: teamID, certificateSHA256: identity.certificateSHA256,
+                deviceUDID: udid, selfBundleID: currentBundleID,
+                customAppNames: customAppNames
+            )
+            guard generation == inventoryVerification.generation else { return }
             deviceUDID = udid
             installedProfiles = profiles
-            let teamID = snapshot?.teams.first?.identifier ?? profiles.first(where: { $0.bundleID == currentBundleID })?.teamID ?? ""
-            var mergedNames = Dictionary(
-                (snapshot?.appIDs ?? []).map { ($0.bundleIdentifier, $0.name) },
-                uniquingKeysWith: { first, _ in first }
-            )
-            let initialTargets = LocalDeviceManager.discoverTargets(
-                from: profiles,
-                teamID: teamID,
-                certificateSHA256: identity.certificateSHA256,
-                deviceUDID: udid,
-                selfBundleID: currentBundleID,
-                portalAppNames: mergedNames,
-                selfDisplayName: "Strict Renewal"
-            )
-            let targetBundleIDs = initialTargets.flatMap { [$0.bundleID] + $0.extensions.map(\.bundleID) }
-            let fetchedNames = await deviceManager.fetchInstalledAppDisplayNames(bundleIDs: targetBundleIDs, documentsDirectory: docs)
-            if !fetchedNames.isEmpty {
-                deviceDisplayNames = fetchedNames
-                for (bid, name) in fetchedNames {
-                    mergedNames[bid] = name
-                }
+            installedAppInventory = inventory
+            discoveredApps = targets
+            if let data = try? JSONEncoder().encode(targets) {
+                UserDefaults.standard.set(data, forKey: "strictRenewal.lastVerifiedApps.v1")
             }
-            for (bid, custom) in customAppNames where !custom.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                mergedNames[bid] = custom
+            // Cancel any old reminder derived from a different inventory before fetching icons.
+            reminderStatus = await reminderManager.updateSchedule(for: targets)
+            await loadAndFetchIcons(for: targets, documentsDirectory: docs)
+            guard inventoryVerification.confirm(generation: generation) else {
+                reminderManager.cancelSchedule()
+                return
             }
-            discoveredApps = LocalDeviceManager.discoverTargets(
-                from: profiles,
-                teamID: teamID,
-                certificateSHA256: identity.certificateSHA256,
-                deviceUDID: udid,
-                selfBundleID: currentBundleID,
-                portalAppNames: mergedNames,
-                selfDisplayName: customAppNames[currentBundleID] ?? "Strict Renewal"
-            )
-            await loadAndFetchIcons(for: discoveredApps, documentsDirectory: docs)
-            deviceConnectionState = .connected(appCount: discoveredApps.count, profileCount: profiles.count)
-            deviceStatus = CoreL10n.tr("已发现 \(discoveredApps.count) 个可续签应用（共 \(profiles.count) 份描述文件）", "Discovered \(discoveredApps.count) apps (\(profiles.count) profiles)")
-            reminderStatus = await reminderManager.updateSchedule(for: discoveredApps)
-            await diagnosticLog.record(RedactedDiagnosticEvent(
-                stage: .profileCheck,
-                succeeded: true,
-                summary: "Local scan OK: profiles=\(profiles.count) discovered=\(discoveredApps.count) icons=\(appIconImages.count)/\(discoveredApps.count) names=\(fetchedNames.count)"
-            ))
+            deviceConnectionState = .connected(appCount: targets.count, profileCount: profiles.count)
+            deviceStatus = CoreL10n.tr("已发现 \(targets.count) 个可续签应用（共 \(profiles.count) 份描述文件）", "Discovered \(targets.count) apps (\(profiles.count) profiles)")
+            await diagnosticLog.record(RedactedDiagnosticEvent(stage: .profileCheck, succeeded: true,
+                summary: "Local scan OK: profiles=\(profiles.count) installed=\(inventory.count) discovered=\(targets.count) extensions=\(targets.flatMap(\.extensions).count)"))
         } catch {
+            guard generation == inventoryVerification.generation else { return }
             let msg = error.localizedDescription
-            let lower = msg.lowercased()
-            if lower.contains("vpn") || lower.contains("tunnel") || lower.contains("timed out") || lower.contains("connect") || lower.contains("socket") {
+            if let deviceError = error as? LocalDeviceError, case .vpnDisconnected = deviceError {
                 deviceConnectionState = .vpnDisconnected(msg)
             } else {
                 deviceConnectionState = .error(msg)
             }
-            deviceStatus = CoreL10n.tr("扫描失败：\(msg)", "Scan failed: \(msg)")
-            await diagnosticLog.record(RedactedDiagnosticEvent(
-                stage: .profileCheck,
-                succeeded: false,
-                summary: "Local scan failed: \(msg)"
-            ))
+            deviceStatus = CoreL10n.tr("扫描失败，待核实：\(msg)", "Scan failed, verification pending: \(msg)")
+            // Retain the last display snapshot; do not notify or renew from it.
+            reminderStatus = await reminderManager.updateSchedule(for: [])
+            await diagnosticLog.record(RedactedDiagnosticEvent(stage: .profileCheck, succeeded: false,
+                summary: "Local scan failed: \(msg)"))
         }
         diagnosticEvents = await diagnosticLog.snapshot()
     }
 
     func renewSingleApp(_ target: ManagedAppTarget) async {
-        guard !busy else { return }
+        guard canRenewConfirmedApps, let confirmedTarget = discoveredApps.first(where: { $0.bundleID == target.bundleID }) else {
+            renewalProgressMessage = LocalDeviceError.unverifiedTarget.localizedDescription
+            return
+        }
+        let target = confirmedTarget
         guard let session = activeSession else {
             renewalProgressMessage = CoreL10n.tr("续签失败：未登录 Apple Account。", "Renewal failed: Not signed in to Apple Account.")
             return
@@ -482,7 +526,10 @@ enum DeviceConnectionState: Equatable {
     }
 
     func renewAllApps() async {
-        guard !busy else { return }
+        guard canRenewConfirmedApps else {
+            renewalProgressMessage = LocalDeviceError.unverifiedTarget.localizedDescription
+            return
+        }
         guard let session = activeSession else {
             renewalProgressMessage = CoreL10n.tr("批量续签失败：未登录 Apple Account。", "Batch renewal failed: Not signed in.")
             return
@@ -544,7 +591,9 @@ enum DeviceConnectionState: Equatable {
     }
 
     func refreshProfile(for appID: AppID) async {
-        guard let session = activeSession, let snap = snapshot, let team = snap.teams.first else { return }
+        guard canRenewConfirmedApps,
+              discoveredApps.contains(where: { $0.bundleID == appID.bundleIdentifier || $0.extensions.contains(where: { $0.bundleID == appID.bundleIdentifier }) }),
+              let session = activeSession, let snap = snapshot, let team = snap.teams.first else { return }
         guard let cert = snap.certificates.first else {
             lastProfileMessage = CoreL10n.tr("服务器未找到现有开发证书，已停止（禁止自动创建证书）。", "No existing development certificate found on portal; stopped.")
             return
@@ -620,23 +669,13 @@ enum DeviceConnectionState: Equatable {
         }
         UserDefaults.standard.set(customAppSymbols, forKey: "strictRenewal.customAppSymbols")
 
-        // Re-apply display names immediately
-        if !installedProfiles.isEmpty, let identity = loadedIdentity, let udid = deviceUDID {
-            let teamID = snapshot?.teams.first?.identifier ?? installedProfiles.first(where: { $0.bundleID == currentBundleID })?.teamID ?? ""
-            var mergedNames = Dictionary(
-                (snapshot?.appIDs ?? []).map { ($0.bundleIdentifier, $0.name) },
-                uniquingKeysWith: { first, _ in first }
-            )
-            for (bid, name) in deviceDisplayNames { mergedNames[bid] = name }
-            for (bid, custom) in customAppNames { mergedNames[bid] = custom }
+        // Use only the last confirmed installed-app inventory when reapplying display names.
+        if !installedProfiles.isEmpty, let identity = loadedIdentity, let udid = deviceUDID,
+           let teamID = discoveredApps.first?.teamID {
             discoveredApps = LocalDeviceManager.discoverTargets(
-                from: installedProfiles,
-                teamID: teamID,
-                certificateSHA256: identity.certificateSHA256,
-                deviceUDID: udid,
-                selfBundleID: currentBundleID,
-                portalAppNames: mergedNames,
-                selfDisplayName: customAppNames[currentBundleID] ?? "Strict Renewal"
+                from: installedProfiles, installedApps: installedAppInventory,
+                teamID: teamID, certificateSHA256: identity.certificateSHA256,
+                deviceUDID: udid, selfBundleID: currentBundleID, customAppNames: customAppNames
             )
         }
     }
@@ -669,7 +708,7 @@ enum DeviceConnectionState: Equatable {
     }
 
     func updateReminders() async {
-        reminderStatus = await reminderManager.updateSchedule(for: discoveredApps)
+        reminderStatus = await reminderManager.updateSchedule(for: canRenewConfirmedApps ? discoveredApps : [])
     }
 
     func submitTwoFactorResponse(_ response: TwoFactorResponse) {

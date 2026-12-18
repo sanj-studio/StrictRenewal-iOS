@@ -13,6 +13,7 @@
 	<string>Strict Renewal communicates with the local device loopback tunnel (LocalDevVPN) to inspect and install provisioning profiles.</string>
 	<key>LSApplicationQueriesSchemes</key>
 	<array>
+		<string>wireguard</string>
 		<string>localdevvpn</string>
 	</array>
 	<key>CFBundleDisplayName</key>

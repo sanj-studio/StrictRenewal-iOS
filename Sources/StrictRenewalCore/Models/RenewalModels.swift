@@ -95,3 +95,23 @@ public struct RenewalComponentOutcome: Codable, Equatable, Sendable {
         self.errorMessage = errorMessage
     }
 }
+
+
+/// Only the current network/scan generation can authorize renewal.
+public struct InventoryVerification: Sendable {
+    public private(set) var generation = 0
+    public private(set) var isVerified = false
+
+    public init() {}
+
+    public mutating func invalidate() {
+        generation += 1
+        isVerified = false
+    }
+
+    @discardableResult public mutating func confirm(generation: Int) -> Bool {
+        guard self.generation == generation else { return false }
+        isVerified = true
+        return true
+    }
+}

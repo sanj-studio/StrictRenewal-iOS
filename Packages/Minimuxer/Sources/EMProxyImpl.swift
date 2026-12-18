@@ -136,6 +136,12 @@ public final class EMProxyImpl: @unchecked Sendable, EMProxyAPI {
 
 
 
+    public func retryHandshake() async {
+        if let config = handshakeLock.withLock({ handshakeConfig }), config.enabled {
+            await triggerVPNHandshake(host: config.host, port: config.port)
+        }
+    }
+
     private func triggerVPNHandshake(host: String, port: UInt16) async {
         guard !host.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             debugLog("[EMProxy] triggerVPNHandshake skipped: host is empty")

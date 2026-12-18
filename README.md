@@ -18,9 +18,9 @@
 - **Mac-Free On-Device Renewal**: After initial installation, renew your apps directly on iPhone even when your Mac is completely powered off.
 - **Profile-Only Renewal**: Requests fresh provisioning profiles from Apple and installs them over `LocalDevVPN` without altering your app's original Team ID, Bundle ID, App Groups, Keychain Sharing, or app data.
 - **Real App Names & Icons**: Reads installed app display names (`CFBundleDisplayName` / `CFBundleName` via `installation_proxy`) and home screen icons (`springboard_services`) directly from your device, with optional per-app custom appearance overrides.
-- **Dynamic App & Extension Discovery**: Automatically discovers developer-signed apps and their extensions (such as Keyboard Extensions or Widgets) from installed provisioning profiles. Extensions are kept cleanly inside the App Detail sheet while automatically renewed together with their parent app.
+- **App discovery** matches provisioning profiles to installed apps. A leftover profile alone cannot create a renewal target. Extensions appear in the host app’s details and renew with it.
 - **Single & Batch Renewal**: Renew individual apps or all managed apps in one tap, with live stage feedback and post-install expiration readback verification.
-- **Original Identity Preservation**: Reuses your existing development certificate and private key stored in the local iOS Keychain (`kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`, never synced to iCloud). Never automatically creates, revokes, or replaces certificates.
+- **Original Identity Preservation**: Reuses your existing development certificate and private key stored in the local iOS Keychain (`kSecAttrAccessibleWhenUnlockedThisDeviceOnly`, never synced to iCloud). Never automatically creates, revokes, or replaces certificates.
 - **Native iOS UI**: Clean SwiftUI interface with Home & Settings tabs, instant in-app **Language** switcher (`System` / `English` / `简体中文`, defaulting unsupported system languages to English), system Dark Mode, expiration reminders, LocalDevVPN quick-launch & foreground auto-rescan, and redacted diagnostic logs (max 200 entries / 7 days).
 
 ## Architecture
@@ -63,7 +63,7 @@ On-device provisioning profile inspection and installation require a local loopb
 > **LocalDevVPN App Store Status**: Apple has removed **LocalDevVPN** (`jkcoxson/LocalDevVPN`) from the App Store.
 > - **Previously downloaded**: You can still redownload it from **App Store → Account → Apps / Purchased**.
 > - **Paid Developer account**: You can build and sideload `jkcoxson/LocalDevVPN` directly from source/GitHub Actions.
-> - **WireGuard (`Loopback.conf`) Feasibility (Not Yet Verified on iOS 26.2)**: `Minimuxer` generically scans IPv4 `utun` interfaces (`DeviceConnectionManager`), so it is not hardcoded to LocalDevVPN. However, the App Store **WireGuard** client does not include an internal `NEPacketTunnelProvider` loopback proxy (unlike `LocalDevVPN`/`StosVPN`), has known cellular-data / Wi-Fi-only limitations on iOS 17.4+, and **has not yet been verified on iOS 26.2**.
+> - **Experimental WireGuard option**. Export `StrictRenewal-Loopback.conf` in Settings, import it into WireGuard, enable the tunnel and return to Strict Renewal. The profile uses the public Minimuxer test keys for the local peer at `127.0.0.1:51820`. Use these keys only for this local loopback. Never reuse them for a private VPN.
 > - **Other Community Tunneling Apps**: Tools such as **StikDebug** or **StosVPN** (availability varies by App Store region) are used in `SideStore` / `SideInstaller` / `iLoaderX` ecosystems, though only **LocalDevVPN** is currently verified on iOS 26.2 in this repository.
 
 1. Open **Settings** → **Device Pairing & LocalDevVPN** → **Import Pairing File**, and select your `ALTPairingFile.mobiledevicepairing` file (Strict Renewal validates the plist structure before saving).
@@ -87,15 +87,16 @@ If you use a free Personal Team Apple Account:
 
 ## Verified Scope & Known Limitations
 
-- **Verified on iPhone 17 Pro Max (iOS 26.2)**:
+- **0.8.7 (0807)**. Wi-Fi testing on iOS 26.2 confirmed that the app filters out leftover profiles and groups the keyboard extension with its host. The app now checks tunnel reachability on cellular connections too. Cellular-only scanning and end-to-end renewal on this build still need device testing.
+- **Earlier device checks on iPhone 17 Pro Max (iOS 26.2)**
   - Apple Account SRP + SMS 2FA login and cold-start session reuse (`client_info_sync` HTTP 200).
   - Original Keychain signing identity reuse across cold starts.
   - Dynamic discovery of 3 apps + nested keyboard extension, real `CFBundleDisplayName` / `CFBundleName` resolution, and `springboard_services` icon retrieval (`3/3`).
   - On-device single-app self-renewal with post-install profile expiration readback.
   - Diagnostic log clearing (`clear()`) and `LocalDevVPN` disconnected detection (`NoVPN` / `DeviceEndpointNotInitialized`).
 - **Pending Full Interactive Regression**:
-  - End-to-end **Renew All** batch run on `0.8.3` with `LocalDevVPN` connected (the underlying `ProfileRenewalEngine.renewAll` shares the verified `renewApp` path).
-- **Network Dependency**: Requires internet access for Apple Developer Portal requests and an active `LocalDevVPN` tunnel for local profile installation.
+  - Test the WireGuard loopback and **Renew All** on a physical device with this build.
+- **Network requirements**. Requests to Apple require internet access. Local profile installation needs a working device tunnel. LocalDevVPN is the tested option.
 
 ## License & Third-Party Notices
 

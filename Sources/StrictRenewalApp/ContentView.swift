@@ -83,7 +83,7 @@ private struct HomeView: View {
                         .buttonStyle(.borderedProminent)
                         .tint(.blue)
                         .controlSize(.large)
-                        .disabled(model.busy || model.activeSession == nil || model.loadedIdentity == nil)
+                        .disabled(!model.canRenewConfirmedApps || model.activeSession == nil || model.loadedIdentity == nil)
                         .listRowInsets(EdgeInsets(top: 6, leading: 16, bottom: 6, trailing: 16))
                         .listRowBackground(Color.clear)
                     }
@@ -110,14 +110,9 @@ private struct HomeView: View {
             .onAppear {
                 didInitialAppear = true
             }
-            .onChange(of: scenePhase) { _, newPhase in
-                guard newPhase == .active, didInitialAppear, !model.busy else { return }
-                switch model.deviceConnectionState {
-                case .vpnDisconnected, .error, .unknown:
-                    Task { await model.scanLocalDeviceApps() }
-                case .connected, .scanning:
-                    break
-                }
+            .onChange(of: scenePhase) { _, phase in
+                guard didInitialAppear else { return }
+                model.setDeviceForeground(phase == .active)
             }
         }
     }
@@ -213,28 +208,36 @@ private struct HomeView: View {
 
     private var appsSection: some View {
         Section {
+            if !model.discoveredApps.isEmpty && !model.canRenewConfirmedApps && !model.busy {
+                Text(L10n.tr("上次扫描结果 · 待核实", "Last scan · Verification pending"))
+                    .font(.footnote)
+                    .foregroundStyle(.orange)
+            }
+            if case .error(let message) = model.deviceConnectionState {
+                Text(message).font(.footnote).foregroundStyle(.orange)
+            }
             if case .vpnDisconnected = model.deviceConnectionState {
                 Section {
                     VStack(alignment: .leading, spacing: 10) {
                         Label(
-                            L10n.tr("需要开启 LocalDevVPN 连接本机", "LocalDevVPN Connection Required"),
+                            L10n.tr("需要开启 WireGuard 或 LocalDevVPN", "WireGuard or LocalDevVPN Required"),
                             systemImage: "network.badge.shield.half.filled"
                         )
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(.orange)
 
                         Text(L10n.tr(
-                            "1. 打开 LocalDevVPN 并开启本地隧道。\n2. 返回 Strict Renewal，应用将自动重新扫描。",
-                            "1. Open LocalDevVPN and connect the local tunnel.\n2. Return to Strict Renewal to auto-scan your apps."
+                            "1. 在 WireGuard 中开启 StrictRenewal-Loopback（或开启 LocalDevVPN）。\n2. 返回 Strict Renewal，应用将自动重新扫描。",
+                            "1. Enable StrictRenewal-Loopback in WireGuard (or connect LocalDevVPN).\n2. Return to Strict Renewal to auto-scan your apps."
                         ))
                         .font(.footnote)
                         .foregroundStyle(.secondary)
 
-                        HStack(spacing: 10) {
+                        HStack(spacing: 8) {
                             Button {
-                                openLocalDevVPN()
+                                openTunnelApp(scheme: "wireguard://")
                             } label: {
-                                Label(L10n.tr("打开 LocalDevVPN", "Open LocalDevVPN"), systemImage: "arrow.up.forward.app")
+                                Label("WireGuard", systemImage: "arrow.up.forward.app")
                                     .font(.subheadline.weight(.medium))
                             }
                             .buttonStyle(.borderedProminent)
@@ -242,9 +245,18 @@ private struct HomeView: View {
                             .controlSize(.small)
 
                             Button {
+                                openTunnelApp(scheme: "localdevvpn://")
+                            } label: {
+                                Text("LocalDevVPN")
+                                    .font(.subheadline)
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+
+                            Button {
                                 Task { await model.scanLocalDeviceApps() }
                             } label: {
-                                Text(L10n.tr("重新扫描", "Rescan"))
+                                Text(L10n.tr("重扫", "Rescan"))
                                     .font(.subheadline)
                             }
                             .buttonStyle(.bordered)
@@ -278,7 +290,7 @@ private struct HomeView: View {
                         app: app,
                         iconData: model.appIconImages[app.bundleID],
                         customSymbol: model.customAppSymbols[app.bundleID],
-                        canRenew: !model.busy && model.activeSession != nil && model.loadedIdentity != nil,
+                        canRenew: model.canRenewConfirmedApps && model.activeSession != nil && model.loadedIdentity != nil,
                         onTapDetail: {
                             selectedAppForDetail = app
                         },
@@ -347,7 +359,7 @@ private struct HomeView: View {
     private var emptyAppsHint: String {
         switch model.deviceConnectionState {
         case .vpnDisconnected:
-            return L10n.tr("请先开启 LocalDevVPN，然后下拉刷新或点击右上角扫描。", "Connect LocalDevVPN first, then pull to refresh or tap Rescan.")
+            return L10n.tr("请先开启 WireGuard 或 LocalDevVPN，然后下拉刷新或点击右上角扫描。", "Connect WireGuard or LocalDevVPN first, then pull to refresh or tap Rescan.")
         case .error(let msg):
             return msg
         default:
@@ -355,8 +367,8 @@ private struct HomeView: View {
         }
     }
 
-    private func openLocalDevVPN() {
-        if let vpnURL = URL(string: "localdevvpn://") {
+    private func openTunnelApp(scheme: String) {
+        if let vpnURL = URL(string: scheme) {
             UIApplication.shared.open(vpnURL) { success in
                 if !success, let settingsURL = URL(string: UIApplication.openSettingsURLString) {
                     UIApplication.shared.open(settingsURL)

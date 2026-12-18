@@ -66,6 +66,15 @@ public actor ProfileRenewalEngine {
         documentsDirectory: URL,
         onProgress: (@Sendable (String) -> Void)? = nil
     ) async throws -> AppRenewalReport {
+        let confirmedUDID = try await deviceManager.ensureConnected(documentsDirectory: documentsDirectory)
+        guard confirmedUDID == deviceUDID else { throw LocalDeviceError.unverifiedTarget }
+        let profileIDs = LocalDeviceManager.matchingProfileIDs(installedProfiles, teamID: target.teamID,
+            certificateSHA256: identity.certificateSHA256, deviceUDID: deviceUDID)
+        let inventory = try await deviceManager.readInstalledApplications(documentsDirectory: documentsDirectory, profileBundleIDs: profileIDs)
+        guard let installed = inventory.first(where: { $0.bundleID == target.bundleID }),
+              Set(target.extensions.map(\.bundleID)) == installed.extensions.intersection(profileIDs) else {
+            throw LocalDeviceError.unverifiedTarget
+        }
         onProgress?(CoreL10n.tr("正在核验签名身份…", "Verifying signing identity…"))
         guard let team = snapshot.teams.first(where: { $0.identifier == target.teamID }) else {
             throw RenewalError.certificateNotOnPortal
@@ -118,6 +127,11 @@ public actor ProfileRenewalEngine {
             }
             downloadedByID[bundleID] = parsed
         }
+
+        // Revalidate after network requests, before the first device write.
+        let latestInventory = try await deviceManager.readInstalledApplications(documentsDirectory: documentsDirectory, profileBundleIDs: profileIDs)
+        guard let current = latestInventory.first(where: { $0.bundleID == target.bundleID }),
+              current.extensions == installed.extensions else { throw LocalDeviceError.unverifiedTarget }
 
         // Phase B: Install on device (extensions first, main app last) and track per-component outcome.
         onProgress?(CoreL10n.tr("正在安装描述文件…", "Installing provisioning profiles…"))

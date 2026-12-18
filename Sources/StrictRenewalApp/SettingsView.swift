@@ -197,11 +197,25 @@ struct SettingsView: View {
             }
             .disabled(model.busy)
             Text(L10n.tr(
-                "手机独立续签前，请确保已导入配对文件（ALTPairingFile.mobiledevicepairing）并开启 LocalDevVPN。",
-                "Before renewing on-device, ensure ALTPairingFile.mobiledevicepairing is imported and LocalDevVPN is connected."
+                "手机独立续签前，请确保已导入配对文件（ALTPairingFile.mobiledevicepairing），并在 WireGuard（导入下方回环配置）或 LocalDevVPN 中开启本地隧道。",
+                "Before renewing on-device, import ALTPairingFile.mobiledevicepairing and connect either WireGuard (with the loopback config below) or LocalDevVPN."
             ))
             .font(.footnote)
             .foregroundStyle(.secondary)
+            if let wgURL = WireGuardLoopbackConfig.exportTemporaryFileURL() {
+                ShareLink(item: wgURL) {
+                    Label(L10n.tr("导出 WireGuard 回环配置 (.conf)", "Export WireGuard Loopback (.conf)"), systemImage: "square.and.arrow.up")
+                }
+            }
+            Button(L10n.tr("打开 WireGuard", "Open WireGuard")) {
+                if let wgAppURL = URL(string: "wireguard://") {
+                    UIApplication.shared.open(wgAppURL) { success in
+                        if !success, let settingsURL = URL(string: UIApplication.openSettingsURLString) {
+                            UIApplication.shared.open(settingsURL)
+                        }
+                    }
+                }
+            }
             Button(L10n.tr("打开 LocalDevVPN", "Open LocalDevVPN")) {
                 if let vpnURL = URL(string: "localdevvpn://") {
                     UIApplication.shared.open(vpnURL) { success in

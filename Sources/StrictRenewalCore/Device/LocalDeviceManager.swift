@@ -46,9 +46,33 @@ public struct InstalledProfileSnapshot: Sendable, Equatable {
     }
 }
 
+/// Real app inventory from installation_proxy, independent of provisioning profiles.
+public struct InstalledApplication: Sendable, Equatable {
+    public let bundleID: String
+    public let displayName: String?
+    public let version: String
+    public let buildNumber: String
+    public let extensions: Set<String>
+
+    public init(bundleID: String, displayName: String? = nil, version: String = "",
+                buildNumber: String = "", extensions: Set<String> = []) {
+        self.bundleID = bundleID
+        self.displayName = displayName
+        self.version = version
+        self.buildNumber = buildNumber
+        self.extensions = extensions
+    }
+}
+
 public enum LocalDeviceError: Error, LocalizedError, Equatable, Sendable {
     case missingPairingFile
     case deviceNotReady(String)
+    case networkUnavailable(String)
+    case vpnDisconnected(String)
+    case endpointUnavailable(String)
+    case pairingInvalid(String)
+    case inventoryUnavailable
+    case unverifiedTarget
     case udidUnavailable
     case invalidProfileCMS(String)
     case profileInstallFailed(String)
@@ -56,7 +80,13 @@ public enum LocalDeviceError: Error, LocalizedError, Equatable, Sendable {
     public var errorDescription: String? {
         switch self {
         case .missingPairingFile: CoreL10n.tr("未找到设备配对文件（ALTPairingFile.mobiledevicepairing）。", "Device pairing file (ALTPairingFile.mobiledevicepairing) not found or invalid.")
-        case .deviceNotReady(let detail): CoreL10n.tr("本地设备通信未就绪（请确认 LocalDevVPN 已连接）：\(detail)", "Local device communication not ready (ensure LocalDevVPN is connected): \(detail)")
+        case .deviceNotReady(let detail): CoreL10n.tr("本地设备通信未就绪：\(detail)", "Local device communication not ready: \(detail)")
+        case .networkUnavailable(let detail): CoreL10n.tr("网络不可用：\(detail)", "Network unavailable: \(detail)")
+        case .vpnDisconnected(let detail): CoreL10n.tr("VPN 未连接：\(detail)", "VPN disconnected: \(detail)")
+        case .endpointUnavailable(let detail): CoreL10n.tr("设备服务端点不可达：\(detail)", "Device service endpoint unreachable: \(detail)")
+        case .pairingInvalid(let detail): CoreL10n.tr("配对或设备身份验证失败：\(detail)", "Pairing or device identity verification failed: \(detail)")
+        case .inventoryUnavailable: CoreL10n.tr("无法核实已安装应用清单。", "Installed application inventory could not be verified.")
+        case .unverifiedTarget: CoreL10n.tr("目标应用或扩展尚未核实，请重新扫描。", "App or extension is unverified; rescan first.")
         case .udidUnavailable: CoreL10n.tr("无法读取当前设备 UDID。", "Unable to read device UDID.")
         case .invalidProfileCMS(let detail): CoreL10n.tr("描述文件 CMS 解析失败：\(detail)", "Provisioning profile CMS parsing failed: \(detail)")
         case .profileInstallFailed(let detail): CoreL10n.tr("设备安装描述文件失败：\(detail)", "Failed to install provisioning profile on device: \(detail)")
@@ -67,6 +97,7 @@ public enum LocalDeviceError: Error, LocalizedError, Equatable, Sendable {
 /// Parses `.mobileprovision` CMS payloads and communicates with the local device via Minimuxer.
 public actor LocalDeviceManager {
     private var started = false
+    private var emproxyStarted = false
 
     public init() {}
 
@@ -125,17 +156,157 @@ public actor LocalDeviceManager {
             try await minimuxer.core.start(pairingFile: pairingContent, mountPath: documentsDirectory.path)
             started = true
         }
-        let readiness = await minimuxer.core.isReady(withNetworkCheck: true, withDDIMountCheck: false)
+        var readiness = await minimuxer.core.isReady(withNetworkCheck: true, withDDIMountCheck: false)
+        if case .failure(let error) = readiness, Self.shouldRetryEndpoint(error) {
+            if !emproxyStarted {
+                let targetPort = minimuxer.gateway.servicePort
+                minimuxer.emproxy.setHandshakeClient(host: "10.7.0.1", port: targetPort, enabled: true)
+                do {
+                    try await minimuxer.emproxy.start()
+                    emproxyStarted = true
+                } catch {
+                    // A failed bind or crypto initialization is not a successful start.
+                    emproxyStarted = false
+                }
+            } else {
+                minimuxer.emproxy.setHandshakeClient(host: "10.7.0.1", port: minimuxer.gateway.servicePort, enabled: true)
+                await minimuxer.emproxy.retryHandshake()
+            }
+            await minimuxer.network.refreshEndpoint()
+            readiness = await minimuxer.core.isReady(withNetworkCheck: true, withDDIMountCheck: false)
+        }
         if case .failure(let err) = readiness {
-            throw LocalDeviceError.deviceNotReady(minimuxer.core.describeError(err))
+            throw Self.connectionError(err)
         }
         guard let udid = try await minimuxer.core.fetchUDID(), !udid.isEmpty else {
             throw LocalDeviceError.udidUnavailable
+        }
+        // Query the authenticated device service rather than trusting only the synthetic muxer list.
+        let actualUDID = try await minimuxer.gateway.getLockdownValue(key: "UniqueDeviceID")
+        guard let actualUDID, actualUDID.caseInsensitiveCompare(udid) == .orderedSame else {
+            throw LocalDeviceError.pairingInvalid("Device identity mismatch")
         }
         return udid
         #else
         throw LocalDeviceError.deviceNotReady("Minimuxer is only available on iOS")
         #endif
+    }
+
+    #if canImport(Minimuxer)
+    private nonisolated static func shouldRetryEndpoint(_ error: MinimuxerError) -> Bool {
+        switch error {
+        case .noDevice, .notReachable, .invalidVPN, .connect: true
+        default: false
+        }
+    }
+
+    private nonisolated static func connectionError(_ error: MinimuxerError) -> LocalDeviceError {
+        switch error {
+        case .noConnection: .networkUnavailable(error.description)
+        case .noVPN: .vpnDisconnected(error.description)
+        case .noDevice, .notReachable, .invalidVPN, .connect, .muxerNotListening: .endpointUnavailable(error.description)
+        case .invalidPairing, .pairingNotLoaded: .pairingInvalid(error.description)
+        default: .deviceNotReady(error.description)
+        }
+    }
+    #endif
+
+    public func readInstalledApplications(documentsDirectory: URL, profileBundleIDs: Set<String> = []) async throws -> [InstalledApplication] {
+        #if canImport(Minimuxer)
+        _ = try await ensureConnected(documentsDirectory: documentsDirectory)
+        let minimuxer = Minimuxer.shared()
+        let inventory = try Self.parseInstalledApplications(try await minimuxer.core.fetchInstalledApplicationMetadata())
+        return try await Self.confirmNestedExtensions(in: inventory, profileBundleIDs: profileBundleIDs) { id in
+            try await minimuxer.gateway.probeInstalledContainer(bundleID: id)
+        }
+        #else
+        throw LocalDeviceError.inventoryUnavailable
+        #endif
+    }
+
+    /// InstallationProxy may omit extension records (including iOS keyboard plugins).
+    /// Resolve only descendant profile IDs of an installed host, then independently require
+    /// a successful House Arrest VendContainer lookup. No container files are read.
+    public nonisolated static func confirmNestedExtensions(
+        in inventory: [InstalledApplication],
+        profileBundleIDs: Set<String>,
+        probe: @Sendable (String) async throws -> Bool
+    ) async throws -> [InstalledApplication] {
+        let mainIDs = Set(inventory.map(\.bundleID))
+        let knownExtensions = Set(inventory.flatMap(\.extensions))
+        var extensionsByParent: [String: Set<String>] = [:]
+        for id in profileBundleIDs.subtracting(mainIDs).subtracting(knownExtensions).sorted() {
+            guard let parent = mainIDs.filter({ id.hasPrefix($0 + ".") }).max(by: { $0.count < $1.count }) else { continue }
+            if try await probe(id) { extensionsByParent[parent, default: []].insert(id) }
+        }
+        return inventory.map { app in
+            InstalledApplication(bundleID: app.bundleID, displayName: app.displayName,
+                version: app.version, buildNumber: app.buildNumber,
+                extensions: app.extensions.union(extensionsByParent[app.bundleID] ?? []))
+        }
+    }
+
+    public nonisolated static func matchingProfileIDs(
+        _ profiles: [InstalledProfileSnapshot], teamID: String,
+        certificateSHA256: String, deviceUDID: String
+    ) -> Set<String> {
+        Set(profiles.filter {
+            $0.teamID == teamID && $0.deviceUDIDs.contains(deviceUDID)
+                && $0.certificateSHA256s.contains(certificateSHA256.lowercased())
+        }.map(\.bundleID))
+    }
+
+    /// A malformed response is a failed scan, never an empty successful result.
+    public nonisolated static func parseInstalledApplications(_ records: [Data]) throws -> [InstalledApplication] {
+        let metadata: [[String: Any]] = try records.map { data in
+            guard let record = (try? PropertyListSerialization.propertyList(from: data, format: nil)) as? [String: Any],
+                  let id = record["CFBundleIdentifier"] as? String, !id.isEmpty else {
+                throw LocalDeviceError.inventoryUnavailable
+            }
+            return record
+        }
+        func isPlaceholder(_ record: [String: Any]) -> Bool {
+            record["IsPlaceholder"] as? Bool == true || record["IsDemotedApp"] as? Bool == true
+        }
+        func isExtension(_ record: [String: Any]) -> Bool {
+            (record["CFBundlePackageType"] as? String == "XPC!")
+                || (record["Path"] as? String)?.hasSuffix(".appex") == true
+                || record["NSExtension"] != nil
+        }
+        let mains = metadata.filter { !isPlaceholder($0) && !isExtension($0) }
+        return mains.compactMap { record in
+            guard let id = record["CFBundleIdentifier"] as? String else { return nil }
+            var extensions = Set<String>()
+            // MobileInstallation reports installed plugins in the host's own metadata.
+            if let plugins = record["PlugInKitPlugins"] as? [String: Any] {
+                for (key, value) in plugins {
+                    guard let plugin = value as? [String: Any], !isPlaceholder(plugin) else { continue }
+                    let pluginID = plugin["CFBundleIdentifier"] as? String ?? plugin["BundleIdentifier"] as? String ?? key
+                    if pluginID.hasPrefix(id + ".") { extensions.insert(pluginID) }
+                }
+            } else if let plugins = record["PlugInKitPlugins"] as? [[String: Any]] {
+                for plugin in plugins where !isPlaceholder(plugin) {
+                    if let pluginID = (plugin["CFBundleIdentifier"] ?? plugin["BundleIdentifier"]) as? String,
+                       pluginID.hasPrefix(id + ".") { extensions.insert(pluginID) }
+                }
+            }
+            // Some services return a plugin record separately. Require its actual parent bundle path.
+            if let path = record["Path"] as? String {
+                for plugin in metadata where isExtension(plugin) && !isPlaceholder(plugin) {
+                    if let pluginPath = plugin["Path"] as? String,
+                       pluginPath.hasPrefix(path + "/PlugIns/"),
+                       let pluginID = plugin["CFBundleIdentifier"] as? String {
+                        extensions.insert(pluginID)
+                    }
+                }
+            }
+            let name = [record["CFBundleDisplayName"], record["CFBundleName"]]
+                .compactMap { ($0 as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .first { !$0.isEmpty }
+            return InstalledApplication(bundleID: id, displayName: name,
+                version: record["CFBundleShortVersionString"] as? String ?? "",
+                buildNumber: record["CFBundleVersion"] as? String ?? "", extensions: extensions)
+        }
     }
 
     public func readInstalledProfiles(documentsDirectory: URL) async throws -> [InstalledProfileSnapshot] {
@@ -204,12 +375,12 @@ public actor LocalDeviceManager {
     /// matching the active Team, certificate SHA-256, and device UDID (no hardcoded targets or limits).
     public nonisolated static func discoverTargets(
         from profiles: [InstalledProfileSnapshot],
+        installedApps: [InstalledApplication],
         teamID: String,
         certificateSHA256: String,
         deviceUDID: String,
         selfBundleID: String?,
-        portalAppNames: [String: String] = [:],
-        selfDisplayName: String? = nil
+        customAppNames: [String: String] = [:]
     ) -> [ManagedAppTarget] {
         let certHash = certificateSHA256.lowercased()
         let now = Date()
@@ -232,84 +403,27 @@ public actor LocalDeviceManager {
             }
         }
 
-        let allBundleIDs = Set(latestByBundleID.keys)
-        var extensionParents: [String: String] = [:]
-        for id in allBundleIDs {
-            if let parent = allBundleIDs
-                .filter({ $0 != id && id.hasPrefix($0 + ".") })
-                .max(by: { $0.count < $1.count }) {
-                extensionParents[id] = parent
+        // Presence and parentage are proven by installation_proxy, never by profile IDs alone.
+        let installedByID = Dictionary(installedApps.map { ($0.bundleID, $0) }, uniquingKeysWith: { first, _ in first })
+        let extensionIDs = Set(installedApps.flatMap(\.extensions))
+        return installedByID.values.sorted { $0.bundleID < $1.bundleID }.compactMap { app in
+            let mainID = app.bundleID
+            guard let mainProfile = latestByBundleID[mainID], !extensionIDs.contains(mainID) else { return nil }
+            let isSelf = mainID == selfBundleID
+            let extensions = app.extensions.sorted().compactMap { id -> ManagedExtensionTarget? in
+                guard let profile = latestByBundleID[id] else { return nil }
+                return ManagedExtensionTarget(
+                    bundleID: id, displayName: customAppNames[id] ?? id,
+                    profileExpiration: profile.expirationDate
+                )
             }
-        }
-
-        let mainIDs = allBundleIDs.filter { extensionParents[$0] == nil }.sorted()
-        return mainIDs.compactMap { mainID in
-            guard let mainProfile = latestByBundleID[mainID] else { return nil }
-            let isSelf = (mainID == selfBundleID)
-            let appTitle = friendlyAppName(
-                bundleID: mainID,
-                profileName: mainProfile.name,
-                portalAppNames: portalAppNames,
-                isSelfApp: isSelf,
-                selfDisplayName: selfDisplayName
-            )
-            let extTargets = allBundleIDs
-                .filter { extensionParents[$0] == mainID }
-                .sorted()
-                .compactMap { extID -> ManagedExtensionTarget? in
-                    guard let extProfile = latestByBundleID[extID] else { return nil }
-                    let extTitle = friendlyAppName(
-                        bundleID: extID,
-                        profileName: extProfile.name,
-                        portalAppNames: portalAppNames,
-                        isSelfApp: false,
-                        selfDisplayName: nil
-                    )
-                    return ManagedExtensionTarget(
-                        bundleID: extID,
-                        displayName: extTitle,
-                        profileExpiration: extProfile.expirationDate
-                    )
-                }
             return ManagedAppTarget(
-                bundleID: mainID,
-                teamID: teamID,
-                displayName: appTitle,
-                version: "",
-                buildNumber: "",
-                profileExpiration: mainProfile.expirationDate,
-                extensions: extTargets,
-                isSelfApp: isSelf
+                bundleID: mainID, teamID: teamID,
+                displayName: customAppNames[mainID] ?? app.displayName ?? mainID,
+                version: app.version, buildNumber: app.buildNumber,
+                profileExpiration: mainProfile.expirationDate, extensions: extensions, isSelfApp: isSelf
             )
         }
-    }
-
-    private nonisolated static func friendlyAppName(
-        bundleID: String,
-        profileName: String,
-        portalAppNames: [String: String],
-        isSelfApp: Bool,
-        selfDisplayName: String?
-    ) -> String {
-        if isSelfApp, let selfDisplayName, !selfDisplayName.isEmpty {
-            return selfDisplayName
-        }
-        if let portalName = portalAppNames[bundleID]?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !portalName.isEmpty,
-           !portalName.hasPrefix("XC ") {
-            return portalName
-        }
-        let cleanedProfile = profileName
-            .replacingOccurrences(of: "iOS Team Provisioning Profile: ", with: "")
-            .replacingOccurrences(of: "XC iOS: ", with: "")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        if !cleanedProfile.isEmpty && cleanedProfile != bundleID && !cleanedProfile.contains("*") {
-            return cleanedProfile
-        }
-        if let last = bundleID.split(separator: ".").last {
-            return String(last).capitalized
-        }
-        return bundleID
     }
 
     /// Parses a `.mobileprovision` CMS signed plist.

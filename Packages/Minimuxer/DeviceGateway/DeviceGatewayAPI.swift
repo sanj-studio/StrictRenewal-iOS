@@ -79,11 +79,20 @@ public protocol DeviceGatewayAPI: AnyObject, Sendable {
     func afcReadFile(bundleId: String, path: String) async throws -> Data
     func afcGetFileInfo(bundleId: String, path: String) async throws -> (isDirectory: Bool, fileSize: Int64)
 
+    func fetchInstalledApplicationMetadata() async throws -> [Data]
+    func probeInstalledContainer(bundleID: String) async throws -> Bool
     func fetchAppDisplayNames(bundleIds: [String]) async throws -> [String: String]
     func fetchAppIconPNGData(bundleId: String) async throws -> Data
 }
 
 public extension DeviceGatewayAPI {
+    func fetchInstalledApplicationMetadata() async throws -> [Data] {
+        throw DeviceGatewayError(.unsupportedOperation, reason: "installation_proxy inventory")
+    }
+    func probeInstalledContainer(bundleID: String) async throws -> Bool {
+        throw DeviceGatewayError(.unsupportedOperation, reason: "installed container probe")
+    }
+
     // Active service port for the currently loaded pairing file mode
     var servicePort: UInt16 {
         getPort(for: pairingFileType)

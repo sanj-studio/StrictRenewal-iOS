@@ -183,6 +183,8 @@ final internal class NetworkObserverService: NetworkObserverAPI, @unchecked Send
         return true
     }
     
+    var pathStatus: NWPath.Status { monitor.currentPath.status }
+
     var isWifiSatisfied: Bool {
         let path = monitor.currentPath
         return path.status == .satisfied && path.usesInterfaceType(.wifi)

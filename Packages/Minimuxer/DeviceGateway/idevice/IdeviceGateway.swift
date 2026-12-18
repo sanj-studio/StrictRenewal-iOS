@@ -733,6 +733,16 @@ public final class IdeviceGateway: BaseDeviceGateway, DeviceGatewayAPI {
             cleanup: lockdownd_client_free,
             serviceName: "lockdownd"
         ) { client in
+            // Lockdown exposes protected device identity only in an authenticated session.
+            if key == "UniqueDeviceID", self.pairingFileType == .lockdown {
+                guard let pairingFile = self.pairingFile else {
+                    throw IdeviceGatewayError(.invalidPairingFile, reason: "Device identity requires pairing")
+                }
+                if let error = lockdownd_start_session(client, pairingFile) {
+                    defer { self.safeFreeError(error) }
+                    throw IdeviceGatewayError(.invalidPairingFile, reason: "Device identity session failed: \(self.getErrorMessage(from: error))")
+                }
+            }
             var plistVal: plist_t? = nil
             verboseLog("[IdeviceGateway] getLockdownValue calling lockdownd_get_value for \(key)")
             let valErr = lockdownd_get_value(client, key, nil, &plistVal)
@@ -1073,6 +1083,60 @@ public final class IdeviceGateway: BaseDeviceGateway, DeviceGatewayAPI {
                 throw IdeviceGatewayError(.serviceError, reason: "Failed to resolve app paths")
             }
             return (container, bundlePath)
+        }
+    }
+
+    public func probeInstalledContainer(bundleID: String) async throws -> Bool {
+        try await withFFIDispatch {
+            do {
+                let client = try self.startHouseArrestAfc(bundleId: bundleID)
+                defer { self.afcClientFree(client: client) }
+                // Successful VendContainer confirms registration. Do not read any app data.
+                return true
+            } catch let error as DeviceGatewayError {
+                let reason = error.reason.lowercased()
+                if reason.contains("applicationlookupfailed") || reason.contains("applicationnotfound") {
+                    return false
+                }
+                // Transport/permission failures are inconclusive, not evidence of absence.
+                throw error
+            }
+        }
+    }
+
+    public func fetchInstalledApplicationMetadata() async throws -> [Data] {
+        try await withFFIDispatch {
+            try self.performWithEitherService(
+                connectRP: installation_proxy_connect_rsd,
+                connectLockdown: installation_proxy_connect,
+                cleanup: installation_proxy_client_free,
+                serviceName: "instproxy"
+            ) { client in
+                var results: UnsafeMutablePointer<plist_t?>?
+                var count = 0
+                // Browse installed user applications with full metadata, including PlugInKitPlugins.
+                let options = plist_new_dict()
+                defer { plist_free(options) }
+                plist_dict_set_item(options, "ApplicationType", plist_new_string("User"))
+                if let error = installation_proxy_browse(client, options, &results, &count) {
+                    defer { idevice_error_free(error) }
+                    throw IdeviceGatewayError(.serviceError, reason: "Installation inventory failed: \(self.getErrorMessage(from: error))")
+                }
+                guard let results else {
+                    if count == 0 { return [] }
+                    throw IdeviceGatewayError(.serviceError, reason: "Missing installation inventory")
+                }
+                defer {
+                    for i in 0..<count { self.safeFreePlist(results[i]) }
+                    free(results)
+                }
+                return try (0..<count).map { index in
+                    guard let plist = results[index], let data = self.plistNodeToData(plist) else {
+                        throw IdeviceGatewayError(.serviceError, reason: "Invalid installation inventory item")
+                    }
+                    return data
+                }
+            }
         }
     }
 
