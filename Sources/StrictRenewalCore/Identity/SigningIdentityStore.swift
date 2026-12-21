@@ -17,6 +17,7 @@ public struct LoadedSigningIdentity: Sendable {
 }
 
 public enum IdentityStoreError: Error, LocalizedError, Equatable, Sendable {
+    case emptyPKCS12File
     case invalidPKCS12(OSStatus)
     case missingIdentityInPKCS12
     case certificateFingerprintMismatch(expected: String, actual: String)
@@ -28,6 +29,7 @@ public enum IdentityStoreError: Error, LocalizedError, Equatable, Sendable {
 
     public var errorDescription: String? {
         switch self {
+        case .emptyPKCS12File: CoreL10n.tr("所选 .p12 文件为空，无法导入。", "Selected .p12 file is empty and cannot be imported.")
         case .invalidPKCS12(let status): CoreL10n.tr("PKCS#12 解密失败或格式无效（OSStatus: \(status)）。", "PKCS#12 decryption failed or invalid format (OSStatus: \(status)).")
         case .missingIdentityInPKCS12: CoreL10n.tr("导入文件不包含有效的签名证书与私钥。", "Imported file does not contain a valid certificate and private key.")
         case .certificateFingerprintMismatch(let expected, let actual):
@@ -170,6 +172,20 @@ public struct SigningIdentityStore: Sendable {
             }
         }
         throw IdentityStoreError.noStoredIdentity(diagnostics.joined(separator: "; "))
+    }
+
+    /// Reads raw PKCS#12 bytes immediately within the URL's security-scoped resource
+    /// lifetime so callers can safely prompt for a passphrase after the scope closes.
+    public static func readSecurityScopedPKCS12Data(from url: URL) throws -> Data {
+        let accessed = url.startAccessingSecurityScopedResource()
+        defer {
+            if accessed { url.stopAccessingSecurityScopedResource() }
+        }
+        let data = try Data(contentsOf: url)
+        guard !data.isEmpty else {
+            throw IdentityStoreError.emptyPKCS12File
+        }
+        return data
     }
 
     /// Validates an encrypted PKCS#12 payload with `verifyAndExtractPKCS12` (including

@@ -37,14 +37,14 @@
    cd StrictRenewal-iOS
    ```
 2. **Configure signing (do not commit personal IDs)**:
-   Copy `Config/Signing.xcconfig.example` to `Config/Signing.xcconfig` (gitignored) or pass your signing parameters directly to `xcodebuild` (default public Bundle ID: `com.sanjstudio.strictrenewal`):
+   Copy `Config/Signing.xcconfig.example` to `Config/Signing.xcconfig` (gitignored) or pass your signing parameters directly to `xcodebuild` (default public Bundle ID: `com.sanj.strictrenewal`):
    ```bash
    xcodebuild -project StrictRenewal.xcodeproj \
      -scheme StrictRenewal \
      -configuration Release \
      -destination 'generic/platform=iOS' \
      SR_DEVELOPMENT_TEAM=YOUR_TEAM_ID \
-     SR_PRODUCT_BUNDLE_ID=com.sanjstudio.strictrenewal \
+     SR_PRODUCT_BUNDLE_ID=com.sanj.strictrenewal \
      SR_CODE_SIGN_STYLE=Automatic
    ```
 3. **Install onto your iPhone** via Xcode or `xcrun devicectl device install app`.
@@ -66,7 +66,7 @@ On-device provisioning profile inspection and installation require a local loopb
 > - **Experimental WireGuard option**. Export `StrictRenewal-Loopback.conf` in Settings, import it into WireGuard, enable the tunnel and return to Strict Renewal. The profile uses the public Minimuxer test keys for the local peer at `127.0.0.1:51820`. Use these keys only for this local loopback. Never reuse them for a private VPN.
 > - **Other Community Tunneling Apps**: Tools such as **StikDebug** or **StosVPN** (availability varies by App Store region) are used in `SideStore` / `SideInstaller` / `iLoaderX` ecosystems, though only **LocalDevVPN** is currently verified on iOS 26.2 in this repository.
 
-1. Open **Settings** → **Device Pairing & LocalDevVPN** → **Import Pairing File**, and select your `ALTPairingFile.mobiledevicepairing` file (Strict Renewal validates the plist structure before saving).
+1. Open **Settings** → **Device Pairing & LocalDevVPN** → **Import Pairing File**, and select your `.mobiledevicepairing` (Lockdown) or `.rppairing` (RemotePairing) file. Strict Renewal validates the structure before saving, supports runtime hot-reload, and can discover `_remotepairing._tcp` ports via Bonjour.
 2. Ensure your local loopback tunnel (**LocalDevVPN** if available) is installed and connected.
 3. On first launch, the **First-Time Setup** checklist on Home tracks `.p12` import, pairing file import, and Apple Account sign-in; once configured, the checklist hides automatically.
 4. When Strict Renewal detects that the tunnel is disconnected, tap **Open LocalDevVPN**, enable the tunnel, and return to Strict Renewal—it will automatically rescan your device.
@@ -87,7 +87,7 @@ If you use a free Personal Team Apple Account:
 
 ## Verified Scope & Known Limitations
 
-- **0.8.7 (0807)**. Wi-Fi testing on iOS 26.2 confirmed that the app filters out leftover profiles and groups the keyboard extension with its host. The app now checks tunnel reachability on cellular connections too. Cellular-only scanning and end-to-end renewal on this build still need device testing.
+- **0.8.14 (0814)**. Includes IPv4 `utun` tunnel alignment & cellular `ECONNREFUSED` diagnostics, RemotePairing (`.rppairing`) support with Bonjour port discovery and pairing hot-reload, normalized UDID matching with per-team portal snapshot refresh and safe device registration fallback, compact Home renewal results, public Bundle ID migration (`com.sanj.strictrenewal`), and unified Settings file importer with immediate security-scoped `.p12` preloading. Verified on iOS 26.2 over Wi-Fi with LocalDevVPN and 30/30 offline core unit tests passing.
 - **Earlier device checks on iPhone 17 Pro Max (iOS 26.2)**
   - Apple Account SRP + SMS 2FA login and cold-start session reuse (`client_info_sync` HTTP 200).
   - Original Keychain signing identity reuse across cold starts.

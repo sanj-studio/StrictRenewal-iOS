@@ -21,13 +21,14 @@ public enum MinimuxerConstants {
     public static let empServerHost = "127.0.0.1"
     public static let empServerPort: UInt16 = 51820           // default EMProxy WireGuard loopback port
     public static let empServerBindAddress = "\(empServerHost):\(empServerPort)"
+    public static let defaultLoopbackPeerIp = "10.7.0.1"
     
     public static let vpnHandshakeTimeoutNs: UInt64 = 10_000_000_000
     
     public static let heartbeatTimeoutMs: UInt32 = 12000
     public static let deviceFetchTimeoutMs: UInt16 = 5000
     public static let deviceFetchSleepMs: UInt32 = 250
-    public static var defaultTCPProbeTimeoutMs: Int = 250
+    public static var defaultTCPProbeTimeoutMs: Int = 1000
     
     public static let pkgPath = "PublicStaging"
     public static let usbmuxdEnvKey = "USBMUXD_SOCKET_ADDRESS"

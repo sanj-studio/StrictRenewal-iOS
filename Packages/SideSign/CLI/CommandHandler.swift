@@ -15,7 +15,7 @@ import AnisetteKit
 
 public enum CommandHandler {
     static let strictRenewalTeamID = "TEAM123456"
-    private static let strictRenewalBundleID = "com.sanjstudio.strictrenewal"
+    private static let strictRenewalBundleID = "com.sanj.strictrenewal"
 
     static func strictRenewalTeam(in teams: [Team], requestedID: String?) throws -> Team {
         if let requestedID, requestedID != strictRenewalTeamID {

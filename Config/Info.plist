@@ -11,6 +11,10 @@
 	</array>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>Strict Renewal communicates with the local device loopback tunnel (LocalDevVPN) to inspect and install provisioning profiles.</string>
+	<key>NSBonjourServices</key>
+	<array>
+		<string>_remotepairing._tcp</string>
+	</array>
 	<key>LSApplicationQueriesSchemes</key>
 	<array>
 		<string>wireguard</string>

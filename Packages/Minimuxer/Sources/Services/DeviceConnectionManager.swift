@@ -16,6 +16,8 @@ actor DeviceConnectionManager {
     private var interfacesCache: Set<NetInfo> = []
     private var connectionConfigCache: ConnectionConfigBinding?
     private var lastConnectionMode: DeviceConnectionMode? = nil
+    private var lastServicePort: UInt16? = nil
+    private var lastPairingFileType: PairingProtocol? = nil
     
     // local vpn params
     var vpnIface: TunnelNetInfo?
@@ -25,6 +27,7 @@ actor DeviceConnectionManager {
     var isDerivedPeerIpReachable = false
     var overridePeerIp: String?
     var isOverridePeerIpReachable = false
+    var lastProbeDiagnostic: LocalVPNProbeDiagnostic?
 
     // remote server params
     var remoteServerIp: String?
@@ -60,21 +63,32 @@ actor DeviceConnectionManager {
         connectionConfigCache?.getConnectionMode() ?? .notConfigured
     }
 
-    nonisolated private func tcpProbe(_ ip: String?) -> Bool {
+    nonisolated private func tcpProbeResult(_ ip: String?) -> TCPProbeResult? {
         guard let ip, !ip.isEmpty else {
             debugLog("[minimuxer] [iface] tcpProbe skipped — IP is nil or empty")
-            return false
+            return nil
         }
         let port = gateway.servicePort
-        let reachable = NetworkUtils.testTCP(ip: ip, port: port, timeoutMs: deviceProbeTimeout)
-        debugLog("[minimuxer] [iface] tcpProbe \(ip):\(port) (protocol: .\(gateway.pairingFileType)) -> \(reachable ? "reachable" : "unreachable")")
-        return reachable
+        let outcome = NetworkUtils.probeTCP(ip: ip, port: port, timeoutMs: deviceProbeTimeout)
+        debugLog("[minimuxer] [iface] tcpProbe \(outcome.compactDescription) (protocol: .\(gateway.pairingFileType))")
+        return outcome
+    }
+
+    nonisolated private func tcpProbe(_ ip: String?) -> Bool {
+        tcpProbeResult(ip)?.reachable ?? false
     }
 
     @discardableResult
     func refresh(quietScan: Bool = false) async -> Bool {
         let connectionMode = getPreferredConnectionMode()
-        defer { lastConnectionMode = connectionMode }
+        let currentServicePort = gateway.servicePort
+        let currentPairingFileType = gateway.pairingFileType
+        let isServiceEndpointUnchanged = lastServicePort == currentServicePort && lastPairingFileType == currentPairingFileType
+        defer {
+            lastConnectionMode = connectionMode
+            lastServicePort = currentServicePort
+            lastPairingFileType = currentPairingFileType
+        }
 
         switch connectionMode {
             case .notConfigured:
@@ -109,6 +123,7 @@ actor DeviceConnectionManager {
                 let isDerivedIpUnchanged = lastDerivedPeer == derivedPeerIp && lastDerivedPeerMask == derivedPeerSubnetMask
                 let isReportedIpUnchanged = lastReportedPeer == reportedPeerIp
                 if lastConnectionMode == connectionMode &&
+                    isServiceEndpointUnchanged &&
                     lastInterfacesCache == interfacesCache &&
                     isOverrideIpUnchanged && isDerivedIpUnchanged && isReportedIpUnchanged &&
                     lastIsDerivedPeerIpReachable == isDerivedPeerIpReachable &&
@@ -150,7 +165,10 @@ actor DeviceConnectionManager {
                 let rawServerIp = connectionConfigCache?.getRemoteServerIp()
                 let serverIp = (rawServerIp?.isEmpty ?? true) ? nil : rawServerIp
                 let reachable = tcpProbe(serverIp)
-                if self.lastConnectionMode == connectionMode && serverIp == remoteServerIp && reachable == isRemoteServerIpReachable {
+                if self.lastConnectionMode == connectionMode &&
+                    isServiceEndpointUnchanged &&
+                    serverIp == remoteServerIp &&
+                    reachable == isRemoteServerIpReachable {
                     debugLog("[minimuxer] [iface] no remote server state changes detected, skipping refresh")
                     return false
                 }
@@ -186,77 +204,106 @@ actor DeviceConnectionManager {
     }
 
     private func resolveLocalVPNTunnel(from interfaces: Set<NetInfo>) async -> (tunnel: TunnelNetInfo?, candidatePeer: CandidatePeer?, isReachable: Bool) {
-        // Device connection strictly operates on IPv4 utun tunnels only
-        let tunnels = interfaces
+        let port = gateway.servicePort
+        let timeoutMs = deviceProbeTimeout
+        let allUTuns = interfaces
             .compactMap { $0 as? TunnelNetInfo }
-            .filter { 
-                 $0.tunnelType == .utun && 
-                !$0.interfaceAddresses.v4.isEmpty && $0.interfaceAddresses.v6.isEmpty 
-            }
+            .filter { $0.tunnelType == .utun }
             .sorted { $0.name < $1.name }
-        guard !tunnels.isEmpty else { return (nil, nil, false) }
 
-        // pick all candidate peer ips
-        let candidates = tunnels.flatMap { resolveCandidatePeers(for: $0) }
-        guard !candidates.isEmpty else { return (nil, nil, false) }
-
-        // parallelized tcp service port probing on all candidate ips
-        let resolved = await withTaskGroup(of: CandidatePeer?.self, returning: CandidatePeer?.self) { group in
-            for candidate in candidates {
-                group.addTask { self.tcpProbe(candidate.ip) ? candidate : nil }
-            }
-            for await case let candidate? in group {
-                group.cancelAll()
-                return candidate
-            }
-            return nil
+        let utunSummaries = allUTuns.map { tunnel -> String in
+            let v4 = tunnel.interfaceAddresses.v4.isEmpty
+                ? "none"
+                : tunnel.interfaceAddresses.v4.map(\.host).joined(separator: "|")
+            return "\(tunnel.name)(v4=\(v4),v6=\(tunnel.interfaceAddresses.v6.count))"
         }
+
+        let descriptors = allUTuns.map { tunnel in
+            LocalVPNTunnelPolicy.TunnelDescriptor(
+                name: tunnel.name,
+                ipv4Addresses: tunnel.interfaceAddresses.v4.map(\.host),
+                ipv6Count: tunnel.interfaceAddresses.v6.count,
+                routes: tunnel.destinationRoutes.map {
+                    LocalVPNTunnelPolicy.RouteCandidate(
+                        gatewayIPv4: $0.gatewayIPv4,
+                        destinationIPv4: $0.destinationIPv4,
+                        destinationIPv4Mask: $0.destinationIPv4Mask
+                    )
+                },
+                linkLayerDestinationIPv4: tunnel.linkLayerDestinationIP?.v4?.host
+            )
+        }
+
+        let hasIPv4UTun = LocalVPNTunnelPolicy.hasEligibleIPv4UTun(in: descriptors)
+        let tunnelByName = Dictionary(uniqueKeysWithValues: allUTuns.map { ($0.name, $0) })
+        let policyCandidates = LocalVPNTunnelPolicy.resolveCandidatePeers(
+            from: descriptors,
+            fallbackPeerIP: MinimuxerConstants.defaultLoopbackPeerIp
+        )
+        let candidates: [CandidatePeer] = policyCandidates.compactMap { item in
+            guard let tunnel = tunnelByName[item.tunnelName] else { return nil }
+            return CandidatePeer(tunnel: tunnel, ip: item.ip, mask: item.mask)
+        }
+
+        guard !candidates.isEmpty else {
+            lastProbeDiagnostic = LocalVPNProbeDiagnostic(
+                pathStatus: "unknown",
+                hasIPv4UTun: hasIPv4UTun,
+                servicePort: port,
+                timeoutMs: timeoutMs,
+                utunInterfaces: utunSummaries,
+                candidatePeers: [],
+                probeResults: [],
+                probeErrnoCodes: [],
+                selectedPeerIp: nil
+            )
+            return (nil, nil, false)
+        }
+
+        // Parallelized TCP service port probing across all deduplicated candidates (including fallback 10.7.0.1).
+        let (resolved, probeOutcomes) = await withTaskGroup(
+            of: (Int, CandidatePeer, TCPProbeResult).self,
+            returning: (CandidatePeer?, [(Int, TCPProbeResult)]).self
+        ) { group in
+            for (index, candidate) in candidates.enumerated() {
+                group.addTask {
+                    let result = NetworkUtils.probeTCP(ip: candidate.ip, port: port, timeoutMs: timeoutMs)
+                    return (index, candidate, result)
+                }
+            }
+            var outcomes: [(Int, TCPProbeResult)] = []
+            for await (index, candidate, result) in group {
+                outcomes.append((index, result))
+                if result.reachable {
+                    group.cancelAll()
+                    return (candidate, outcomes)
+                }
+            }
+            return (nil, outcomes)
+        }
+
+        let sortedOutcomes = probeOutcomes
+            .sorted { $0.0 < $1.0 }
+            .map(\.1)
+        let formattedProbes = sortedOutcomes.map(\.compactDescription)
+        let probeErrnoCodes = sortedOutcomes.compactMap(\.errnoCode)
+
+        lastProbeDiagnostic = LocalVPNProbeDiagnostic(
+            pathStatus: "unknown",
+            hasIPv4UTun: hasIPv4UTun,
+            servicePort: port,
+            timeoutMs: timeoutMs,
+            utunInterfaces: utunSummaries,
+            candidatePeers: candidates.map(\.ip),
+            probeResults: formattedProbes,
+            probeErrnoCodes: probeErrnoCodes,
+            selectedPeerIp: resolved?.ip
+        )
 
         if let resolved {
             return (resolved.tunnel, resolved, true)
         }
 
         return (nil, nil, false)
-    }
-
-    private func isValidCandidatePeer(_ ip: String, for tunnel: TunnelNetInfo) -> Bool {
-        guard !ip.isEmpty,
-               ip != "0.0.0.0",             // reject catch all  addr (not unicast connectable)
-               ip != "default",             // reject default    addr (not unicast connectable)
-               ip != "255.255.255.255",     // reject broadcast  addr (not unicast connectable)
-              !ip.hasPrefix("127."),        // reject localhost  addr (not preferred coz ourself)
-              !ip.hasPrefix("224."),        // reject multicast  addr (not unicast connectable)
-              !ip.hasPrefix("239.") else    // private multicast addr (not unicast connectable)
-        {
-            return false
-        }
-        // Reject self-addresses
-        let isSelf = tunnel.interfaceAddresses.v4.contains { $0.host == ip }
-        return !isSelf
-    }
-
-    private func resolveCandidatePeers(for tunnel: TunnelNetInfo) -> [CandidatePeer] {
-        var candidates: [CandidatePeer] = []
-        var seen = Set<String>()
-
-        func addCandidate(_ ip: String?, mask: String?) {
-            guard let ip = ip, isValidCandidatePeer(ip, for: tunnel), !seen.contains(ip) else { return }
-            seen.insert(ip)
-            let candidate = CandidatePeer(tunnel: tunnel, ip: ip, mask: mask)
-            candidates.append(candidate)
-        }
-
-        // Priority 1: Destination Gateway from route table
-        for route in tunnel.destinationRoutes {
-            addCandidate(route.gatewayIPv4, mask: "255.255.255.255")
-        }
-        // Priority 2: Target Destination IP from route table (preserves route destination subnet mask)
-        for route in tunnel.destinationRoutes {
-            addCandidate(route.destinationIPv4, mask: route.destinationIPv4Mask)
-        }
-        // Priority 3: Point-to-point link layer destination
-        addCandidate(tunnel.linkLayerDestinationIP?.v4?.host, mask: "255.255.255.255")
-
-        return candidates
     }
 }

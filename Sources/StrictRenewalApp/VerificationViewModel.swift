@@ -34,8 +34,27 @@ enum DeviceConnectionState: Equatable {
     private(set) var identityStatus = CoreL10n.tr("未检查", "Not Checked")
     private(set) var loadedIdentity: LoadedSigningIdentity?
     private(set) var identityImportMessage: String?
+    private(set) var identityImportSucceeded = false
     private(set) var hasPairingFile = false
+    private(set) var pairingInfo: ValidatedPairingFile?
     private(set) var pairingImportMessage: String?
+    private(set) var pairingImportSucceeded = false
+
+    var remotePairingPortMode: RemotePairingPortMode = .automatic {
+        didSet {
+            guard oldValue != remotePairingPortMode else { return }
+            portDiscovery.portMode = remotePairingPortMode
+            manualPortValidationError = nil
+            if remotePairingPortMode != .manualOverride || portDiscovery.manualOverridePort != nil {
+                if hasPairingFile && pairingInfo?.protocolKind == .rppairing {
+                    requestDeviceRescan()
+                }
+            }
+        }
+    }
+    var manualRemotePairingPortText: String = ""
+    private(set) var manualPortValidationError: String?
+    private(set) var lastDiscoveredRemotePairingPort: UInt16?
 
     private(set) var anisetteStatus = CoreL10n.tr("未测试", "Not Tested")
     private(set) var authStatus = CoreL10n.tr("正在恢复会话…", "Restoring session…")
@@ -96,7 +115,16 @@ enum DeviceConnectionState: Equatable {
     private(set) var renewalReports: [AppRenewalReport] = []
     private(set) var renewalProgressMessage: String?
 
-    private let deviceManager = LocalDeviceManager()
+    var failedRenewalDetails: [RenewalFailureDetail] {
+        AppRenewalReport.failureDetails(from: renewalReports)
+    }
+
+    var hasRecentRenewalSection: Bool {
+        renewalProgressMessage != nil || !failedRenewalDetails.isEmpty
+    }
+
+    private let deviceManager: LocalDeviceManager
+    private let portDiscovery: RemotePairingPortDiscovery
     let reminderManager = ExpirationReminderManager()
     private(set) var reminderStatus: String?
 
@@ -108,11 +136,20 @@ enum DeviceConnectionState: Equatable {
     private static let remembered2FAModeKey = "strictRenewal.last2FAMode"
     private static let remembered2FAPhoneIDKey = "strictRenewal.last2FAPhoneID"
 
-    private let diagnosticLog: DiagnosticLog = {
+    private let diagnosticLog: DiagnosticLog
+
+    init() {
         let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
         let logURL = docs?.appendingPathComponent("StrictRenewalDiagnosticLog.json")
-        return DiagnosticLog(fileURL: logURL)
-    }()
+        let log = DiagnosticLog(fileURL: logURL)
+        let discovery = RemotePairingPortDiscovery()
+        self.diagnosticLog = log
+        self.portDiscovery = discovery
+        self.deviceManager = LocalDeviceManager(diagnosticLog: log, portDiscovery: discovery)
+        self.remotePairingPortMode = discovery.portMode
+        self.manualRemotePairingPortText = discovery.manualOverridePort.map(String.init) ?? ""
+        self.lastDiscoveredRemotePairingPort = discovery.lastDiscoveredPort
+    }
 
     private var currentBundleID: String {
         Bundle.main.bundleIdentifier ?? ""
@@ -151,25 +188,61 @@ enum DeviceConnectionState: Equatable {
     }
 
     func refreshPairingFilePresence() {
+        lastDiscoveredRemotePairingPort = portDiscovery.lastDiscoveredPort
         guard let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first else {
             hasPairingFile = false
+            pairingInfo = nil
             return
         }
         let pairingURL = docs.appendingPathComponent("ALTPairingFile.mobiledevicepairing")
-        hasPairingFile = FileManager.default.fileExists(atPath: pairingURL.path)
+        guard FileManager.default.fileExists(atPath: pairingURL.path) else {
+            hasPairingFile = false
+            pairingInfo = nil
+            return
+        }
+        do {
+            pairingInfo = try LocalDeviceManager.loadValidatedPairingFile(from: pairingURL)
+            hasPairingFile = true
+        } catch {
+            pairingInfo = nil
+            hasPairingFile = false
+            pairingImportSucceeded = false
+            pairingImportMessage = CoreL10n.tr("现有配对文件无效：\(error.localizedDescription)", "Existing pairing file is invalid: \(error.localizedDescription)")
+        }
+    }
+
+    func applyManualRemotePairingPort() {
+        let trimmed = manualRemotePairingPortText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let port = RemotePairingPortDiscovery.parsePort(trimmed) else {
+            manualPortValidationError = CoreL10n.tr("请输入 1–65535 之间的有效端口号", "Enter a valid port number between 1 and 65535")
+            return
+        }
+        manualPortValidationError = nil
+        manualRemotePairingPortText = "\(port)"
+        portDiscovery.manualOverridePort = port
+        if remotePairingPortMode != .manualOverride {
+            remotePairingPortMode = .manualOverride
+        } else if hasPairingFile && pairingInfo?.protocolKind == .rppairing {
+            requestDeviceRescan()
+        }
     }
 
     func importSigningIdentity(from url: URL, passphrase: String) async {
-        let accessed = url.startAccessingSecurityScopedResource()
-        defer {
-            if accessed { url.stopAccessingSecurityScopedResource() }
-        }
         do {
-            let data = try Data(contentsOf: url)
+            let data = try SigningIdentityStore.readSecurityScopedPKCS12Data(from: url)
+            await importSigningIdentity(data: data, passphrase: passphrase)
+        } catch {
+            await recordIdentityImportFailure(error.localizedDescription)
+        }
+    }
+
+    func importSigningIdentity(data: Data, passphrase: String) async {
+        do {
             let store = SigningIdentityStore(service: currentBundleID)
             let loaded = try store.importAndStorePKCS12(data, passphrase: passphrase)
             loadedIdentity = loaded
             identityStatus = CoreL10n.tr("已导入并验证身份：\(loaded.commonName) (SHA-256: \(loaded.certificateSHA256.prefix(12))…)", "Imported & verified: \(loaded.commonName) (SHA-256: \(loaded.certificateSHA256.prefix(12))…)")
+            identityImportSucceeded = true
             identityImportMessage = CoreL10n.tr("导入成功：\(loaded.commonName)", "Imported: \(loaded.commonName)")
             await diagnosticLog.record(RedactedDiagnosticEvent(
                 stage: .profileCheck,
@@ -181,19 +254,24 @@ enum DeviceConnectionState: Equatable {
                 await scanLocalDeviceApps()
             }
         } catch {
-            identityImportMessage = CoreL10n.tr("导入失败：\(error.localizedDescription)", "Import failed: \(error.localizedDescription)")
-            await diagnosticLog.record(RedactedDiagnosticEvent(
-                stage: .profileCheck,
-                succeeded: false,
-                summary: "PKCS#12 import failed: \(error.localizedDescription)"
-            ))
-            diagnosticEvents = await diagnosticLog.snapshot()
+            await recordIdentityImportFailure(error.localizedDescription)
         }
+    }
+
+    func recordIdentityImportFailure(_ message: String) async {
+        identityImportSucceeded = false
+        identityImportMessage = CoreL10n.tr("导入失败：\(message)", "Import failed: \(message)")
+        await diagnosticLog.record(RedactedDiagnosticEvent(
+            stage: .profileCheck,
+            succeeded: false,
+            summary: "PKCS#12 import failed: \(message)"
+        ))
+        diagnosticEvents = await diagnosticLog.snapshot()
     }
 
     func importPairingFile(from url: URL) async {
         guard let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first else {
-            pairingImportMessage = CoreL10n.tr("无法访问 Documents 目录", "Unable to access Documents directory")
+            await recordPairingImportFailure(CoreL10n.tr("无法访问 Documents 目录", "Unable to access Documents directory"))
             return
         }
         let accessed = url.startAccessingSecurityScopedResource()
@@ -201,17 +279,25 @@ enum DeviceConnectionState: Equatable {
             if accessed { url.stopAccessingSecurityScopedResource() }
         }
         do {
-            try LocalDeviceManager.installPairingFile(from: url, toDocuments: docs)
+            let validated = try LocalDeviceManager.installPairingFile(from: url, toDocuments: docs)
+            pairingInfo = validated
             hasPairingFile = true
-            pairingImportMessage = CoreL10n.tr("配对文件已验证并导入", "Pairing file validated and imported")
+            let jsonNoteZH = validated.convertedFromJSON ? "，JSON 已自动转换" : ""
+            let jsonNoteEN = validated.convertedFromJSON ? ", converted from JSON" : ""
+            pairingImportSucceeded = true
+            pairingImportMessage = CoreL10n.tr(
+                "配对文件已验证并导入（\(validated.protocolKind.shortBadge)\(jsonNoteZH)）",
+                "Pairing file validated & imported (\(validated.protocolKind.shortBadge)\(jsonNoteEN))"
+            )
             await diagnosticLog.record(RedactedDiagnosticEvent(
                 stage: .profileCheck,
                 succeeded: true,
-                summary: "Imported and validated ALTPairingFile.mobiledevicepairing"
+                summary: "Imported pairing file: protocol=\(validated.protocolKind.rawValue) id=\(validated.identifierPrefix) convertedFromJSON=\(validated.convertedFromJSON)"
             ))
             diagnosticEvents = await diagnosticLog.snapshot()
             await scanLocalDeviceApps()
         } catch {
+            pairingImportSucceeded = false
             pairingImportMessage = CoreL10n.tr("配对文件无效：\(error.localizedDescription)", "Invalid pairing file: \(error.localizedDescription)")
             await diagnosticLog.record(RedactedDiagnosticEvent(
                 stage: .profileCheck,
@@ -220,6 +306,17 @@ enum DeviceConnectionState: Equatable {
             ))
             diagnosticEvents = await diagnosticLog.snapshot()
         }
+    }
+
+    func recordPairingImportFailure(_ message: String) async {
+        pairingImportSucceeded = false
+        pairingImportMessage = CoreL10n.tr("配对文件导入失败：\(message)", "Pairing file import failed: \(message)")
+        await diagnosticLog.record(RedactedDiagnosticEvent(
+            stage: .profileCheck,
+            succeeded: false,
+            summary: "Pairing file import failed: \(message)"
+        ))
+        diagnosticEvents = await diagnosticLog.snapshot()
     }
 
     func checkStoredIdentity() {
@@ -392,10 +489,13 @@ enum DeviceConnectionState: Equatable {
             }
         }
         do {
+            await deviceManager.beginScanSession()
             let udid = try await deviceManager.ensureConnected(documentsDirectory: docs)
+            lastDiscoveredRemotePairingPort = portDiscovery.lastDiscoveredPort
             let profiles = try await deviceManager.readInstalledProfiles(documentsDirectory: docs)
             guard let teamID = profiles.first(where: {
-                      $0.bundleID == currentBundleID && $0.deviceUDIDs.contains(udid)
+                      $0.bundleID == currentBundleID
+                          && LocalDeviceManager.containsNormalizedUDID($0.deviceUDIDs, matching: udid)
                           && $0.certificateSHA256s.contains(identity.certificateSHA256.lowercased())
                   })?.teamID else {
                 throw LocalDeviceError.inventoryUnavailable
@@ -433,6 +533,7 @@ enum DeviceConnectionState: Equatable {
             await diagnosticLog.record(RedactedDiagnosticEvent(stage: .profileCheck, succeeded: true,
                 summary: "Local scan OK: profiles=\(profiles.count) installed=\(inventory.count) discovered=\(targets.count) extensions=\(targets.flatMap(\.extensions).count)"))
         } catch {
+            lastDiscoveredRemotePairingPort = portDiscovery.lastDiscoveredPort
             guard generation == inventoryVerification.generation else { return }
             let msg = error.localizedDescription
             if let deviceError = error as? LocalDeviceError, case .vpnDisconnected = deviceError {
@@ -480,25 +581,20 @@ enum DeviceConnectionState: Equatable {
 
         do {
             let coordinator = try makeCoordinator()
-            let activeSnapshot: DeveloperPortalSnapshot
-            if let existing = snapshot {
-                activeSnapshot = existing
-            } else {
-                renewalProgressMessage = CoreL10n.tr("正在同步 Apple 开发者账号资源…", "Syncing Apple Developer Portal resources…")
-                let fetched = try await coordinator.fetchDeveloperSnapshot(authSession: session)
-                snapshot = fetched
-                activeSnapshot = fetched
-            }
+            renewalProgressMessage = CoreL10n.tr("正在同步 Apple 开发者账号资源…", "Syncing Apple Developer Portal resources…")
+            let freshSnapshot = try await coordinator.fetchDeveloperSnapshot(authSession: session, teamID: target.teamID)
+            snapshot = freshSnapshot
 
             let engine = ProfileRenewalEngine(authCoordinator: coordinator, deviceManager: deviceManager, diagnosticLog: diagnosticLog)
             let report = try await engine.renewApp(
                 target,
                 authSession: session,
-                snapshot: activeSnapshot,
+                snapshot: freshSnapshot,
                 identity: identity,
                 deviceUDID: udid,
                 installedProfiles: installedProfiles,
                 documentsDirectory: docs,
+                snapshotAlreadyRefreshed: true,
                 onProgress: { [weak self] message in
                     Task { @MainActor in self?.renewalProgressMessage = message }
                 }
@@ -506,7 +602,7 @@ enum DeviceConnectionState: Equatable {
             renewalReports = [report]
             if report.allSucceeded {
                 let latestExp = report.components.compactMap(\.newExpiration).max()
-                renewalProgressMessage = CoreL10n.tr("续签成功：\(target.bundleID)", "Renewed: \(target.bundleID)") + (latestExp.map { CoreL10n.tr("（新到期：\($0.formatted(date: .abbreviated, time: .shortened))）", " (Expires: \($0.formatted(date: .abbreviated, time: .shortened)))") } ?? "")
+                renewalProgressMessage = CoreL10n.tr("续签成功：\(target.displayName)", "Renewed: \(target.displayName)") + (latestExp.map { CoreL10n.tr("（新到期：\($0.formatted(date: .abbreviated, time: .shortened))）", " (Expires: \($0.formatted(date: .abbreviated, time: .shortened)))") } ?? "")
             } else {
                 let firstErr = report.components.first(where: { !$0.succeeded })?.errorMessage ?? CoreL10n.tr("部分组件失败", "Some components failed")
                 renewalProgressMessage = CoreL10n.tr("续签失败：\(firstErr)", "Renewal failed: \(firstErr)")
@@ -555,25 +651,23 @@ enum DeviceConnectionState: Equatable {
 
         do {
             let coordinator = try makeCoordinator()
-            let activeSnapshot: DeveloperPortalSnapshot
-            if let existing = snapshot {
-                activeSnapshot = existing
-            } else {
-                renewalProgressMessage = CoreL10n.tr("正在同步 Apple 开发者账号资源…", "Syncing Apple Developer Portal resources…")
-                let fetched = try await coordinator.fetchDeveloperSnapshot(authSession: session)
-                snapshot = fetched
-                activeSnapshot = fetched
-            }
+            renewalProgressMessage = CoreL10n.tr("正在同步 Apple 开发者账号资源…", "Syncing Apple Developer Portal resources…")
+            let freshSnapshot = try await coordinator.fetchDeveloperSnapshot(
+                authSession: session,
+                teamID: discoveredApps.first?.teamID
+            )
+            snapshot = freshSnapshot
 
             let engine = ProfileRenewalEngine(authCoordinator: coordinator, deviceManager: deviceManager, diagnosticLog: diagnosticLog)
             let reports = await engine.renewAll(
                 discoveredApps,
                 authSession: session,
-                snapshot: activeSnapshot,
+                snapshot: freshSnapshot,
                 identity: identity,
                 deviceUDID: udid,
                 installedProfiles: installedProfiles,
                 documentsDirectory: docs,
+                snapshotAlreadyRefreshed: true,
                 onProgress: { [weak self] message in
                     Task { @MainActor in self?.renewalProgressMessage = message }
                 }
@@ -591,9 +685,14 @@ enum DeviceConnectionState: Equatable {
     }
 
     func refreshProfile(for appID: AppID) async {
+        let matchedTarget = discoveredApps.first(where: {
+            $0.bundleID == appID.bundleIdentifier || $0.extensions.contains(where: { $0.bundleID == appID.bundleIdentifier })
+        })
         guard canRenewConfirmedApps,
-              discoveredApps.contains(where: { $0.bundleID == appID.bundleIdentifier || $0.extensions.contains(where: { $0.bundleID == appID.bundleIdentifier }) }),
-              let session = activeSession, let snap = snapshot, let team = snap.teams.first else { return }
+              let matchedTarget,
+              let session = activeSession,
+              let snap = snapshot,
+              let team = snap.teams.first(where: { $0.identifier == matchedTarget.teamID }) ?? snap.selectedTeam ?? snap.teams.first else { return }
         guard let cert = snap.certificates.first else {
             lastProfileMessage = CoreL10n.tr("服务器未找到现有开发证书，已停止（禁止自动创建证书）。", "No existing development certificate found on portal; stopped.")
             return
@@ -605,7 +704,7 @@ enum DeviceConnectionState: Equatable {
             let profile = try await coordinator.downloadOrUpdateProfile(
                 for: appID,
                 team: team,
-                certificateID: cert.id ?? "",
+                certificateID: cert.identifier ?? "",
                 deviceIDs: snap.devices.compactMap(\.identifier),
                 session: session.session
             )

@@ -1142,76 +1142,82 @@ public final class IdeviceGateway: BaseDeviceGateway, DeviceGatewayAPI {
 
     public func fetchAppDisplayNames(bundleIds: [String]) async throws -> [String: String] {
         guard !bundleIds.isEmpty else { return [:] }
-        return try performWithEitherService(
-            connectRP: installation_proxy_connect_rsd,
-            connectLockdown: installation_proxy_connect,
-            cleanup: installation_proxy_client_free,
-            serviceName: "instproxy"
-        ) { client in
-            var outResult: UnsafeMutableRawPointer? = nil
-            var outLen: Int = 0
+        return try await withFFIDispatch {
+            try self.verifyInitialized()
+            return try self.performWithEitherService(
+                connectRP: installation_proxy_connect_rsd,
+                connectLockdown: installation_proxy_connect,
+                cleanup: installation_proxy_client_free,
+                serviceName: "instproxy"
+            ) { client in
+                var outResult: UnsafeMutableRawPointer? = nil
+                var outLen: Int = 0
 
-            let cStrings = bundleIds.map { strdup($0) }
-            defer { cStrings.forEach { if let p = $0 { free(p) } } }
-            var ptrs: [UnsafePointer<Int8>?] = cStrings.map { $0.map { UnsafePointer($0) } }
+                let cStrings = bundleIds.map { strdup($0) }
+                defer { cStrings.forEach { if let p = $0 { free(p) } } }
+                var ptrs: [UnsafePointer<Int8>?] = cStrings.map { $0.map { UnsafePointer($0) } }
 
-            let err = installation_proxy_get_apps(client, nil, &ptrs, ptrs.count, &outResult, &outLen)
-            if let err = err {
-                let msg = self.getErrorMessage(from: err)
-                idevice_error_free(err)
-                throw IdeviceGatewayError(.serviceError, reason: "Failed to lookup app metadata: \(msg)")
-            }
-            guard let resultPtr = outResult, outLen > 0 else {
-                return [:]
-            }
-            defer { free(resultPtr) }
-
-            let plistArray = resultPtr.assumingMemoryBound(to: plist_t?.self)
-            var names: [String: String] = [:]
-            for i in 0..<outLen {
-                guard let plistVal = plistArray[i] else { continue }
-                guard let bidPlist = plist_dict_get_item(plistVal, "CFBundleIdentifier"),
-                      let bundleID = getRustPlistString(bidPlist), !bundleID.isEmpty else {
-                    continue
+                let err = installation_proxy_get_apps(client, nil, &ptrs, ptrs.count, &outResult, &outLen)
+                if let err = err {
+                    let msg = self.getErrorMessage(from: err)
+                    idevice_error_free(err)
+                    throw IdeviceGatewayError(.serviceError, reason: "Failed to lookup app metadata: \(msg)")
                 }
-                let displayName = plist_dict_get_item(plistVal, "CFBundleDisplayName")
-                    .flatMap { getRustPlistString($0) }?
-                    .trimmingCharacters(in: .whitespacesAndNewlines)
-                let bundleName = plist_dict_get_item(plistVal, "CFBundleName")
-                    .flatMap { getRustPlistString($0) }?
-                    .trimmingCharacters(in: .whitespacesAndNewlines)
-                if let displayName, !displayName.isEmpty {
-                    names[bundleID] = displayName
-                } else if let bundleName, !bundleName.isEmpty {
-                    names[bundleID] = bundleName
+                guard let resultPtr = outResult, outLen > 0 else {
+                    return [:]
                 }
+                defer { free(resultPtr) }
+
+                let plistArray = resultPtr.assumingMemoryBound(to: plist_t?.self)
+                var names: [String: String] = [:]
+                for i in 0..<outLen {
+                    guard let plistVal = plistArray[i] else { continue }
+                    guard let bidPlist = plist_dict_get_item(plistVal, "CFBundleIdentifier"),
+                          let bundleID = self.getRustPlistString(bidPlist), !bundleID.isEmpty else {
+                        continue
+                    }
+                    let displayName = plist_dict_get_item(plistVal, "CFBundleDisplayName")
+                        .flatMap { self.getRustPlistString($0) }?
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    let bundleName = plist_dict_get_item(plistVal, "CFBundleName")
+                        .flatMap { self.getRustPlistString($0) }?
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    if let displayName, !displayName.isEmpty {
+                        names[bundleID] = displayName
+                    } else if let bundleName, !bundleName.isEmpty {
+                        names[bundleID] = bundleName
+                    }
+                }
+                return names
             }
-            return names
         }
     }
 
     public func fetchAppIconPNGData(bundleId: String) async throws -> Data {
-        try performWithEitherService(
-            connectRP: springboard_services_connect_rsd,
-            connectLockdown: springboard_services_connect,
-            cleanup: springboard_services_free,
-            serviceName: "springboard"
-        ) { client in
-            var outPtr: UnsafeMutableRawPointer? = nil
-            var outLen: Int = 0
-            let err = bundleId.withCString { cId in
-                springboard_services_get_icon(client, cId, &outPtr, &outLen)
+        try await withFFIDispatch {
+            try self.verifyInitialized()
+            return try self.performWithEitherService(
+                connectRP: springboard_services_connect_rsd,
+                connectLockdown: springboard_services_connect,
+                cleanup: springboard_services_free,
+                serviceName: "springboard"
+            ) { client in
+                var outPtr: UnsafeMutableRawPointer? = nil
+                var outLen: Int = 0
+                let err = bundleId.withCString { cId in
+                    springboard_services_get_icon(client, cId, &outPtr, &outLen)
+                }
+                if let err = err {
+                    let msg = self.getErrorMessage(from: err)
+                    idevice_error_free(err)
+                    throw IdeviceGatewayError(.serviceError, reason: "Failed to fetch icon for \(bundleId): \(msg)")
+                }
+                guard let ptr = outPtr, outLen > 0 else {
+                    return Data()
+                }
+                defer { idevice_data_free(ptr.assumingMemoryBound(to: UInt8.self), UInt(outLen)) }
+                return Data(bytes: ptr, count: outLen)
             }
-            if let err = err {
-                let msg = self.getErrorMessage(from: err)
-                idevice_error_free(err)
-                throw IdeviceGatewayError(.serviceError, reason: "Failed to fetch icon for \(bundleId): \(msg)")
-            }
-            guard let ptr = outPtr, outLen > 0 else {
-                return Data()
-            }
-            defer { idevice_data_free(ptr.assumingMemoryBound(to: UInt8.self), UInt(outLen)) }
-            return Data(bytes: ptr, count: outLen)
         }
     }
     

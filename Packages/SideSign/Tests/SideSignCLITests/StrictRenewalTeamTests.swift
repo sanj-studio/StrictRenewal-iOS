@@ -44,7 +44,7 @@ struct StrictRenewalTeamTests {
 
     @Test func requiresFullCertificateFingerprintBeforePreparingProfileRequest() {
         let arguments = [
-            "create", "--bundle-id", "com.sanjstudio.strictrenewal",
+            "create", "--bundle-id", "com.sanj.strictrenewal",
             "--type", "ios", "--cert-id", "certificate", "--device-id", "device"
         ]
         let options = PortalOptions(teamID: requiredID)
@@ -62,7 +62,7 @@ struct StrictRenewalTeamTests {
     }
 
     @Test func reusesExistingAppIDWithoutSubmittingRegistration() async throws {
-        let existing = AppID(identifier: "existing", name: "Strict Renewal", bundleIdentifier: "com.sanjstudio.strictrenewal")
+        let existing = AppID(identifier: "existing", name: "Strict Renewal", bundleIdentifier: "com.sanj.strictrenewal")
         let result = try await CommandHandler.registerStrictRenewalAppID(bundleID: existing.bundleIdentifier) {
             [existing]
         } register: {
@@ -74,7 +74,7 @@ struct StrictRenewalTeamTests {
     }
 
     @Test func registersMissingAppIDOnlyOnce() async throws {
-        let created = AppID(identifier: "new", name: "Strict Renewal", bundleIdentifier: "com.sanjstudio.strictrenewal")
+        let created = AppID(identifier: "new", name: "Strict Renewal", bundleIdentifier: "com.sanj.strictrenewal")
         var registrations = 0
         let result = try await CommandHandler.registerStrictRenewalAppID(bundleID: created.bundleIdentifier) {
             []
@@ -100,7 +100,7 @@ struct StrictRenewalTeamTests {
     }
 
     @Test func rejectsAmbiguousExistingIDsAndAnUnexpectedRegistrationResult() async {
-        let target = AppID(identifier: "target", name: "Strict Renewal", bundleIdentifier: "com.sanjstudio.strictrenewal")
+        let target = AppID(identifier: "target", name: "Strict Renewal", bundleIdentifier: "com.sanj.strictrenewal")
         let other = AppID(identifier: "other", name: "Other", bundleIdentifier: "org.example.other")
         await #expect(throws: CLIError.self) {
             _ = try await CommandHandler.registerStrictRenewalAppID(bundleID: target.bundleIdentifier) {

@@ -55,7 +55,7 @@ private struct HomeView: View {
                     firstTimeSetupSection
                 }
 
-                if model.renewalProgressMessage != nil || !model.renewalReports.isEmpty {
+                if model.hasRecentRenewalSection {
                     progressAndResultSection
                 }
 
@@ -89,6 +89,7 @@ private struct HomeView: View {
                     }
                 }
             }
+            .listSectionSpacing(.compact)
             .refreshable {
                 await model.scanLocalDeviceApps()
             }
@@ -173,31 +174,24 @@ private struct HomeView: View {
                     if model.busy {
                         ProgressView().controlSize(.small)
                     } else {
-                        Image(systemName: allReportsSucceeded ? "checkmark.circle.fill" : "info.circle.fill")
+                        Image(systemName: allReportsSucceeded ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
                             .foregroundStyle(allReportsSucceeded ? .green : .orange)
                     }
                     Text(progress)
                         .font(.subheadline)
                 }
             }
-            ForEach(model.renewalReports) { report in
-                ForEach(report.components, id: \.bundleID) { comp in
-                    HStack {
-                        Image(systemName: comp.succeeded ? "checkmark.circle.fill" : "xmark.circle.fill")
-                            .foregroundStyle(comp.succeeded ? .green : .red)
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(comp.bundleID)
-                                .font(.caption.monospaced())
-                            if let exp = comp.newExpiration {
-                                Text(L10n.tr("新到期：\(exp.formatted(date: .abbreviated, time: .shortened))", "Expires: \(exp.formatted(date: .abbreviated, time: .shortened))"))
-                                    .font(.caption2)
-                                    .foregroundStyle(.secondary)
-                            } else if let err = comp.errorMessage {
-                                Text(err)
-                                    .font(.caption2)
-                                    .foregroundStyle(.red)
-                            }
-                        }
+            ForEach(model.failedRenewalDetails) { failure in
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: "xmark.circle.fill")
+                        .foregroundStyle(.red)
+                        .padding(.top, 1)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(failure.bundleID)
+                            .font(.caption.monospaced())
+                        Text(failure.errorMessage)
+                            .font(.caption2)
+                            .foregroundStyle(.red)
                     }
                 }
             }
@@ -208,11 +202,6 @@ private struct HomeView: View {
 
     private var appsSection: some View {
         Section {
-            if !model.discoveredApps.isEmpty && !model.canRenewConfirmedApps && !model.busy {
-                Text(L10n.tr("上次扫描结果 · 待核实", "Last scan · Verification pending"))
-                    .font(.footnote)
-                    .foregroundStyle(.orange)
-            }
             if case .error(let message) = model.deviceConnectionState {
                 Text(message).font(.footnote).foregroundStyle(.orange)
             }

@@ -162,7 +162,7 @@
 				SDKROOT = iphoneos;
 				SR_CODE_SIGN_STYLE = Automatic;
 				SR_DEVELOPMENT_TEAM = "";
-				SR_PRODUCT_BUNDLE_ID = com.sanjstudio.strictrenewal;
+				SR_PRODUCT_BUNDLE_ID = com.sanj.strictrenewal;
 				SR_PROVISIONING_PROFILE_SPECIFIER = "";
 				SWIFT_STRICT_CONCURRENCY = complete;
 				SWIFT_VERSION = 6.0;
@@ -178,7 +178,7 @@
 				SDKROOT = iphoneos;
 				SR_CODE_SIGN_STYLE = Automatic;
 				SR_DEVELOPMENT_TEAM = "";
-				SR_PRODUCT_BUNDLE_ID = com.sanjstudio.strictrenewal;
+				SR_PRODUCT_BUNDLE_ID = com.sanj.strictrenewal;
 				SR_PROVISIONING_PROFILE_SPECIFIER = "";
 				SWIFT_STRICT_CONCURRENCY = complete;
 				SWIFT_VERSION = 6.0;
@@ -193,11 +193,11 @@
 				CODE_SIGN_ENTITLEMENTS = Config/StrictRenewal.entitlements;
 				CODE_SIGN_IDENTITY = "Apple Development";
 				CODE_SIGN_STYLE = "$(SR_CODE_SIGN_STYLE)";
-				CURRENT_PROJECT_VERSION = 0807;
+				CURRENT_PROJECT_VERSION = 0814;
 				DEVELOPMENT_TEAM = "$(SR_DEVELOPMENT_TEAM)";
 				INFOPLIST_FILE = Config/Info.plist;
 				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks";
-				MARKETING_VERSION = 0.8.7;
+				MARKETING_VERSION = 0.8.14;
 				PRODUCT_BUNDLE_IDENTIFIER = "$(SR_PRODUCT_BUNDLE_ID)";
 				PRODUCT_NAME = StrictRenewal;
 				PROVISIONING_PROFILE_SPECIFIER = "$(SR_PROVISIONING_PROFILE_SPECIFIER)";
@@ -212,11 +212,11 @@
 				CODE_SIGN_ENTITLEMENTS = Config/StrictRenewal.entitlements;
 				CODE_SIGN_IDENTITY = "Apple Development";
 				CODE_SIGN_STYLE = "$(SR_CODE_SIGN_STYLE)";
-				CURRENT_PROJECT_VERSION = 0807;
+				CURRENT_PROJECT_VERSION = 0814;
 				DEVELOPMENT_TEAM = "$(SR_DEVELOPMENT_TEAM)";
 				INFOPLIST_FILE = Config/Info.plist;
 				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks";
-				MARKETING_VERSION = 0.8.7;
+				MARKETING_VERSION = 0.8.14;
 				PRODUCT_BUNDLE_IDENTIFIER = "$(SR_PRODUCT_BUNDLE_ID)";
 				PRODUCT_NAME = StrictRenewal;
 				PROVISIONING_PROFILE_SPECIFIER = "$(SR_PROVISIONING_PROFILE_SPECIFIER)";

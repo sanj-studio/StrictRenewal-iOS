@@ -3,10 +3,31 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 struct SettingsView: View {
+    private enum ImportKind {
+        case p12
+        case pairing
+
+        var allowedContentTypes: [UTType] {
+            switch self {
+            case .p12:
+                var types: [UTType] = [.pkcs12]
+                if let p12 = UTType(filenameExtension: "p12"), !types.contains(p12) {
+                    types.append(p12)
+                }
+                if let pfx = UTType(filenameExtension: "pfx"), !types.contains(pfx) {
+                    types.append(pfx)
+                }
+                return types
+            case .pairing:
+                return [.data, .propertyList, .xml, .json]
+            }
+        }
+    }
+
     @Bindable var model: VerificationViewModel
-    @State private var showingP12Importer = false
-    @State private var showingPairingImporter = false
-    @State private var pendingP12URL: URL?
+    @State private var activeImportKind: ImportKind = .p12
+    @State private var showingFileImporter = false
+    @State private var pendingP12Data: Data?
     @State private var p12Passphrase = ""
     @State private var showingPassphrasePrompt = false
 
@@ -24,41 +45,79 @@ struct SettingsView: View {
             }
             .navigationTitle(L10n.tr("设置", "Settings"))
             .fileImporter(
-                isPresented: $showingP12Importer,
-                allowedContentTypes: [UTType.pkcs12, UTType(filenameExtension: "p12")].compactMap { $0 },
+                isPresented: $showingFileImporter,
+                allowedContentTypes: activeImportKind.allowedContentTypes,
                 allowsMultipleSelection: false
             ) { result in
-                if case .success(let urls) = result, let url = urls.first {
-                    pendingP12URL = url
-                    p12Passphrase = ""
-                    showingPassphrasePrompt = true
-                }
-            }
-            .fileImporter(
-                isPresented: $showingPairingImporter,
-                allowedContentTypes: [.data, .propertyList, .xml],
-                allowsMultipleSelection: false
-            ) { result in
-                if case .success(let urls) = result, let url = urls.first {
-                    Task { await model.importPairingFile(from: url) }
-                }
+                handleFileImportResult(result, kind: activeImportKind)
             }
             .alert(L10n.tr("输入 .p12 证书口令", "Enter .p12 Passphrase"), isPresented: $showingPassphrasePrompt) {
                 SecureField(L10n.tr("证书口令", "Passphrase"), text: $p12Passphrase)
                 Button(L10n.tr("取消", "Cancel"), role: .cancel) {
-                    pendingP12URL = nil
+                    pendingP12Data = nil
                     p12Passphrase = ""
                 }
                 Button(L10n.tr("导入并验证", "Import & Verify")) {
-                    if let url = pendingP12URL {
+                    if let data = pendingP12Data {
                         let pass = p12Passphrase
-                        pendingP12URL = nil
+                        pendingP12Data = nil
                         p12Passphrase = ""
-                        Task { await model.importSigningIdentity(from: url, passphrase: pass) }
+                        Task { await model.importSigningIdentity(data: data, passphrase: pass) }
                     }
                 }
             } message: {
                 Text(L10n.tr("私钥仅保存在本机钥匙串中，不启用云端同步。", "Your private key stays in local Keychain only with cloud sync disabled."))
+            }
+        }
+    }
+
+    private func handleFileImportResult(_ result: Result<[URL], any Error>, kind: ImportKind) {
+        switch result {
+        case .success(let urls):
+            guard let url = urls.first else {
+                let message = L10n.tr("未选择任何文件。", "No file was selected.")
+                switch kind {
+                case .p12:
+                    pendingP12Data = nil
+                    Task { await model.recordIdentityImportFailure(message) }
+                case .pairing:
+                    Task { await model.recordPairingImportFailure(message) }
+                }
+                return
+            }
+            switch kind {
+            case .p12:
+                do {
+                    let data = try SigningIdentityStore.readSecurityScopedPKCS12Data(from: url)
+                    pendingP12Data = data
+                    p12Passphrase = ""
+                    showingPassphrasePrompt = true
+                } catch {
+                    pendingP12Data = nil
+                    let message = L10n.tr(
+                        "无法读取所选 .p12 文件：\(error.localizedDescription)",
+                        "Unable to read selected .p12 file: \(error.localizedDescription)"
+                    )
+                    Task { await model.recordIdentityImportFailure(message) }
+                }
+            case .pairing:
+                Task { await model.importPairingFile(from: url) }
+            }
+        case .failure(let error):
+            let nsError = error as NSError
+            if nsError.domain == NSCocoaErrorDomain && nsError.code == NSUserCancelledError {
+                return
+            }
+            let message = L10n.tr(
+                "选择文件失败：\(error.localizedDescription)",
+                "File selection failed: \(error.localizedDescription)"
+            )
+            switch kind {
+            case .p12:
+                pendingP12Data = nil
+                Task { await model.recordIdentityImportFailure(message) }
+            case .pairing:
+                Task { await model.recordPairingImportFailure(message) }
             }
         }
     }
@@ -163,10 +222,11 @@ struct SettingsView: View {
             if let msg = model.identityImportMessage {
                 Text(msg)
                     .font(.footnote)
-                    .foregroundStyle(model.loadedIdentity != nil ? .green : .red)
+                    .foregroundStyle(model.identityImportSucceeded ? .green : .red)
             }
             Button(L10n.tr("导入开发签名身份 (.p12)", "Import Signing Identity (.p12)")) {
-                showingP12Importer = true
+                activeImportKind = .p12
+                showingFileImporter = true
             }
             .disabled(model.busy)
             Button(L10n.tr("重新检查钥匙串身份", "Re-check Keychain Identity")) {
@@ -183,6 +243,27 @@ struct SettingsView: View {
         Section {
             LabeledContent(L10n.tr("连接状态", "Connection"), value: deviceStatusText)
             LabeledContent(L10n.tr("配对文件", "Pairing File"), value: model.hasPairingFile ? L10n.tr("已导入", "Imported") : L10n.tr("未导入", "Missing"))
+            if let info = model.pairingInfo {
+                HStack {
+                    Text(L10n.tr("配对协议", "Pairing Protocol"))
+                    Spacer()
+                    Text(info.protocolKind.shortBadge)
+                        .font(.caption.weight(.semibold))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(
+                            (info.protocolKind == .rppairing ? Color.blue : Color.orange).opacity(0.16)
+                        )
+                        .foregroundStyle(info.protocolKind == .rppairing ? .blue : .orange)
+                        .clipShape(Capsule())
+                }
+                LabeledContent(
+                    info.protocolKind == .rppairing
+                        ? L10n.tr("配对标识", "Pairing ID")
+                        : L10n.tr("配对 UDID", "Pairing UDID"),
+                    value: info.identifierPrefix
+                )
+            }
             if let udid = model.deviceUDID {
                 LabeledContent("UDID", value: "\(udid.prefix(12))…")
             }
@@ -190,15 +271,47 @@ struct SettingsView: View {
             if let msg = model.pairingImportMessage {
                 Text(msg)
                     .font(.footnote)
-                    .foregroundStyle(model.hasPairingFile ? .green : .red)
+                    .foregroundStyle(model.pairingImportSucceeded ? .green : .red)
             }
-            Button(L10n.tr("导入配对文件 (.mobiledevicepairing)", "Import Pairing File")) {
-                showingPairingImporter = true
+            Button(L10n.tr("导入配对文件 (.rppairing / .mobiledevicepairing / .json)", "Import Pairing File (.rppairing / .mobiledevicepairing / .json)")) {
+                activeImportKind = .pairing
+                showingFileImporter = true
             }
             .disabled(model.busy)
+
+            Picker(L10n.tr("RemotePairing 端口", "RemotePairing Port"), selection: $model.remotePairingPortMode) {
+                Text(L10n.tr("自动（Bonjour 发现）", "Auto (Bonjour)")).tag(RemotePairingPortMode.automatic)
+                Text(L10n.tr("默认 (49152)", "Default (49152)")).tag(RemotePairingPortMode.defaultPort)
+                Text(L10n.tr("手动覆盖", "Manual Override")).tag(RemotePairingPortMode.manualOverride)
+            }
+
+            if model.remotePairingPortMode == .automatic, let cachedPort = model.lastDiscoveredRemotePairingPort {
+                LabeledContent(L10n.tr("最近发现端口", "Last Discovered Port"), value: "\(cachedPort)")
+            }
+
+            if model.remotePairingPortMode == .manualOverride {
+                HStack(spacing: 8) {
+                    TextField(L10n.tr("自定义端口 (1-65535)", "Custom Port (1-65535)"), text: $model.manualRemotePairingPortText)
+                        .keyboardType(.numberPad)
+                        .onSubmit {
+                            model.applyManualRemotePairingPort()
+                        }
+                    Button(L10n.tr("应用", "Apply")) {
+                        model.applyManualRemotePairingPort()
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
+                if let err = model.manualPortValidationError {
+                    Text(err)
+                        .font(.footnote)
+                        .foregroundStyle(.red)
+                }
+            }
+
             Text(L10n.tr(
-                "手机独立续签前，请确保已导入配对文件（ALTPairingFile.mobiledevicepairing），并在 WireGuard（导入下方回环配置）或 LocalDevVPN 中开启本地隧道。",
-                "Before renewing on-device, import ALTPairingFile.mobiledevicepairing and connect either WireGuard (with the loopback config below) or LocalDevVPN."
+                "支持导入 iOS 17+ .rppairing（XML/Binary Plist 或 JSON 自动转换）以及传统 .mobiledevicepairing（Lockdown），并请在 WireGuard（导入下方回环配置）或 LocalDevVPN 中开启本地隧道。",
+                "Supports iOS 17+ .rppairing (XML/Binary Plist or JSON auto-converted) and legacy .mobiledevicepairing (Lockdown). Connect WireGuard (with the loopback config below) or LocalDevVPN before scanning."
             ))
             .font(.footnote)
             .foregroundStyle(.secondary)

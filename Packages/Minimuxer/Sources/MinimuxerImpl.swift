@@ -144,8 +144,8 @@ final internal class MinimuxerImpl: MinimuxerAPI {
             case .localVPN:
                 let uTunPresent = net.isUTunAvailable
                 if !uTunPresent {
-                    debugLog("[minimuxer] minimuxer not ready: no utun interface found")
-                    return .failure(.noVPN("No utun interface detected — local VPN is not connected"))
+                    debugLog("[minimuxer] minimuxer not ready: no IPv4 utun interface found")
+                    return .failure(.noVPN("No IPv4 utun interface detected — local VPN is not connected"))
                 }
 
                 // check iKEv2 too if in lockdown mode and ios >= 26.4

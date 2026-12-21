@@ -1,4 +1,5 @@
 import Crypto
+import Darwin
 import Foundation
 #if canImport(Minimuxer)
 import Minimuxer
@@ -64,11 +65,57 @@ public struct InstalledApplication: Sendable, Equatable {
     }
 }
 
+public struct LocalVPNProbeSnapshot: Equatable, Sendable {
+    public let usesCellular: Bool
+    public let usesWifi: Bool
+    public let usesWired: Bool
+    public let hasIPv4UTun: Bool
+    public let probeErrnoCodes: [Int32]
+
+    public init(
+        usesCellular: Bool,
+        usesWifi: Bool,
+        usesWired: Bool = false,
+        hasIPv4UTun: Bool,
+        probeErrnoCodes: [Int32]
+    ) {
+        self.usesCellular = usesCellular
+        self.usesWifi = usesWifi
+        self.usesWired = usesWired
+        self.hasIPv4UTun = hasIPv4UTun
+        self.probeErrnoCodes = probeErrnoCodes
+    }
+
+    /// True when the active path is cellular-only (no Wi-Fi/wired), an IPv4 `utun` tunnel is present,
+    /// and a local TCP probe failed with `ECONNREFUSED` (POSIX errno 61).
+    public var isCellularLocalServiceRefused: Bool {
+        usesCellular
+            && !usesWifi
+            && !usesWired
+            && hasIPv4UTun
+            && probeErrnoCodes.contains(ECONNREFUSED)
+    }
+}
+
+public enum LocalDeviceConnectionFailureKind: Equatable, Sendable {
+    case noConnection
+    case noVPN
+    case noDevice
+    case notReachable
+    case invalidVPN
+    case connect
+    case muxerNotListening
+    case invalidPairing
+    case pairingNotLoaded
+    case other
+}
+
 public enum LocalDeviceError: Error, LocalizedError, Equatable, Sendable {
     case missingPairingFile
     case deviceNotReady(String)
     case networkUnavailable(String)
     case vpnDisconnected(String)
+    case cellularLocalServiceUnavailable
     case endpointUnavailable(String)
     case pairingInvalid(String)
     case inventoryUnavailable
@@ -79,10 +126,11 @@ public enum LocalDeviceError: Error, LocalizedError, Equatable, Sendable {
 
     public var errorDescription: String? {
         switch self {
-        case .missingPairingFile: CoreL10n.tr("未找到设备配对文件（ALTPairingFile.mobiledevicepairing）。", "Device pairing file (ALTPairingFile.mobiledevicepairing) not found or invalid.")
+        case .missingPairingFile: CoreL10n.tr("未找到设备配对文件（.rppairing 或 ALTPairingFile.mobiledevicepairing）。", "Device pairing file (.rppairing or ALTPairingFile.mobiledevicepairing) not found.")
         case .deviceNotReady(let detail): CoreL10n.tr("本地设备通信未就绪：\(detail)", "Local device communication not ready: \(detail)")
         case .networkUnavailable(let detail): CoreL10n.tr("网络不可用：\(detail)", "Network unavailable: \(detail)")
         case .vpnDisconnected(let detail): CoreL10n.tr("VPN 未连接：\(detail)", "VPN disconnected: \(detail)")
+        case .cellularLocalServiceUnavailable: CoreL10n.tr("纯蜂窝网络下 iOS 未开启本地设备服务，请连接任意 Wi-Fi（或个人热点）后重试", "iOS local device service is unavailable over cellular-only networks. Connect to any Wi-Fi (or Personal Hotspot) and try again.")
         case .endpointUnavailable(let detail): CoreL10n.tr("设备服务端点不可达：\(detail)", "Device service endpoint unreachable: \(detail)")
         case .pairingInvalid(let detail): CoreL10n.tr("配对或设备身份验证失败：\(detail)", "Pairing or device identity verification failed: \(detail)")
         case .inventoryUnavailable: CoreL10n.tr("无法核实已安装应用清单。", "Installed application inventory could not be verified.")
@@ -96,48 +144,150 @@ public enum LocalDeviceError: Error, LocalizedError, Equatable, Sendable {
 
 /// Parses `.mobileprovision` CMS payloads and communicates with the local device via Minimuxer.
 public actor LocalDeviceManager {
+    private let diagnosticLog: DiagnosticLog?
+    private let portDiscovery: RemotePairingPortDiscovery
     private var started = false
+    private var loadedPairingSHA256: String?
+    private var lastAppliedPortConfig: RemotePairingPortConfiguration?
+    private var lastPortResolution: RemotePairingPortResolution?
+    private var scanSessionVerified = false
     private var emproxyStarted = false
 
-    public init() {}
-
-    public nonisolated static func loadPairingContent(from pairingURL: URL) throws -> String {
-        guard FileManager.default.fileExists(atPath: pairingURL.path) else {
-            throw LocalDeviceError.missingPairingFile
-        }
-        let raw = try Data(contentsOf: pairingURL)
-        if let utf8 = String(data: raw, encoding: .utf8) {
-            let trimmed = utf8.trimmingCharacters(in: .whitespacesAndNewlines)
-            if trimmed.hasPrefix("<") || trimmed.hasPrefix("{") {
-                return utf8
-            }
-        }
-        let plist = try PropertyListSerialization.propertyList(from: raw, format: nil)
-        guard let dict = plist as? [String: Any], !dict.isEmpty else {
-            throw LocalDeviceError.missingPairingFile
-        }
-        let xmlData = try PropertyListSerialization.data(fromPropertyList: dict, format: .xml, options: 0)
-        guard let xmlString = String(data: xmlData, encoding: .utf8) else {
-            throw LocalDeviceError.missingPairingFile
-        }
-        return xmlString
+    public init(
+        diagnosticLog: DiagnosticLog? = nil,
+        portDiscovery: RemotePairingPortDiscovery = RemotePairingPortDiscovery()
+    ) {
+        self.diagnosticLog = diagnosticLog
+        self.portDiscovery = portDiscovery
     }
 
-    public nonisolated static func installPairingFile(from sourceURL: URL, toDocuments documentsDirectory: URL) throws {
-        let xmlString = try loadPairingContent(from: sourceURL)
-        guard let xmlData = xmlString.data(using: .utf8) else {
+    /// Marks the start of a fresh user/app scan so `.rppairing` port discovery and connection diagnostics refresh once.
+    public func beginScanSession() {
+        scanSessionVerified = false
+    }
+
+    private func recordDiagnostic(succeeded: Bool, summary: String) async {
+        guard let diagnosticLog else { return }
+        await diagnosticLog.record(RedactedDiagnosticEvent(
+            stage: .profileCheck,
+            succeeded: succeeded,
+            summary: summary
+        ))
+    }
+
+    public nonisolated static func normalizeUDID(_ raw: String) -> String {
+        raw.components(separatedBy: .whitespacesAndNewlines)
+            .joined()
+            .replacingOccurrences(of: "-", with: "")
+            .uppercased()
+    }
+
+    public nonisolated static func udidsMatch(_ lhs: String, _ rhs: String) -> Bool {
+        let left = normalizeUDID(lhs)
+        let right = normalizeUDID(rhs)
+        return !left.isEmpty && left == right
+    }
+
+    public nonisolated static func containsNormalizedUDID<S: Sequence>(
+        _ udids: S,
+        matching target: String
+    ) -> Bool where S.Element == String {
+        let normalizedTarget = normalizeUDID(target)
+        guard !normalizedTarget.isEmpty else { return false }
+        return udids.contains { normalizeUDID($0) == normalizedTarget }
+    }
+
+    public nonisolated static func redactedUDIDFeature(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let prefix = String(trimmed.prefix(8))
+        let ellipsis = trimmed.count > 8 ? "…" : ""
+        let hasHyphen = trimmed.contains("-")
+        let hasLower = trimmed.range(of: "[a-z]", options: .regularExpression) != nil
+        let hasUpper = trimmed.range(of: "[A-Z]", options: .regularExpression) != nil
+        let caseTag = hasLower && hasUpper ? "mixed" : (hasLower ? "lower" : (hasUpper ? "upper" : "digit"))
+        return "\(prefix)\(ellipsis)(len=\(trimmed.count),hyphen=\(hasHyphen),case=\(caseTag))"
+    }
+
+    public nonisolated static func formatConnectionDiagnostic(
+        protocolKind: PairingProtocolKind,
+        port: UInt16,
+        bonjourPort: UInt16?,
+        candidates: [UInt16] = [],
+        detail: String? = nil
+    ) -> String {
+        var parts: [String] = [
+            "protocol=\(protocolKind.rawValue)",
+            "port=\(port)",
+            "bonjourPort=\(bonjourPort.map(String.init) ?? "none")"
+        ]
+        if !candidates.isEmpty {
+            parts.append("candidates=[\(candidates.map(String.init).joined(separator: ","))]")
+        }
+        if let detail, !detail.isEmpty {
+            parts.append(detail)
+        }
+        return parts.joined(separator: " ")
+    }
+
+    public nonisolated static func loadValidatedPairingFile(from pairingURL: URL) throws -> ValidatedPairingFile {
+        do {
+            return try PairingFileValidator.validate(fileURL: pairingURL)
+        } catch PairingFileValidationError.fileNotFound {
+            throw LocalDeviceError.missingPairingFile
+        } catch {
+            throw LocalDeviceError.pairingInvalid(error.localizedDescription)
+        }
+    }
+
+    public nonisolated static func loadPairingContent(from pairingURL: URL) throws -> String {
+        try loadValidatedPairingFile(from: pairingURL).canonicalXMLContent
+    }
+
+    @discardableResult
+    public nonisolated static func installPairingFile(from sourceURL: URL, toDocuments documentsDirectory: URL) throws -> ValidatedPairingFile {
+        let validated = try loadValidatedPairingFile(from: sourceURL)
+        guard let xmlData = validated.canonicalXMLContent.data(using: .utf8) else {
             throw LocalDeviceError.missingPairingFile
         }
         try FileManager.default.createDirectory(at: documentsDirectory, withIntermediateDirectories: true)
         let destURL = documentsDirectory.appendingPathComponent("ALTPairingFile.mobiledevicepairing")
         try xmlData.write(to: destURL, options: .atomic)
+        return validated
     }
 
     public func ensureConnected(documentsDirectory: URL) async throws -> String {
         let pairingURL = documentsDirectory.appendingPathComponent("ALTPairingFile.mobiledevicepairing")
-        let pairingContent = try Self.loadPairingContent(from: pairingURL)
+        let validatedPairing = try Self.loadValidatedPairingFile(from: pairingURL)
+        let pairingContent = validatedPairing.canonicalXMLContent
         #if canImport(Minimuxer)
         let minimuxer = Minimuxer.shared()
+        let currentPortConfig = portDiscovery.currentConfiguration
+        let pairingChanged = started && loadedPairingSHA256 != validatedPairing.contentSHA256
+        let portConfigChanged = lastAppliedPortConfig != currentPortConfig
+
+        if started && !pairingChanged && !portConfigChanged && scanSessionVerified {
+            let fastReadiness = await minimuxer.core.isReady(withNetworkCheck: true, withDDIMountCheck: false)
+            if case .success = fastReadiness {
+                return try await verifyAuthenticatedDeviceUDID(using: minimuxer)
+            }
+            scanSessionVerified = false
+        }
+
+        let candidatePorts: [UInt16]
+        if validatedPairing.protocolKind == .rppairing {
+            let resolution = await portDiscovery.resolveCandidates(preferredIdentifier: validatedPairing.identifier)
+            lastPortResolution = resolution
+            lastAppliedPortConfig = currentPortConfig
+            candidatePorts = resolution.candidates
+            minimuxer.gateway.setPort(resolution.primaryPort, for: .rppairing)
+        } else {
+            lastPortResolution = nil
+            lastAppliedPortConfig = currentPortConfig
+            candidatePorts = [MinimuxerConstants.lockdowndPort]
+        }
+
+        let bonjourPort = lastPortResolution?.bonjourPort
+
         if !started {
             let binding = ConnectionConfigBinding(
                 setTunnelIfaceIp: { _ in },
@@ -155,41 +305,146 @@ public actor LocalDeviceManager {
             await minimuxer.network.start()
             try await minimuxer.core.start(pairingFile: pairingContent, mountPath: documentsDirectory.path)
             started = true
-        }
-        var readiness = await minimuxer.core.isReady(withNetworkCheck: true, withDDIMountCheck: false)
-        if case .failure(let error) = readiness, Self.shouldRetryEndpoint(error) {
-            if !emproxyStarted {
-                let targetPort = minimuxer.gateway.servicePort
-                minimuxer.emproxy.setHandshakeClient(host: "10.7.0.1", port: targetPort, enabled: true)
-                do {
-                    try await minimuxer.emproxy.start()
-                    emproxyStarted = true
-                } catch {
-                    // A failed bind or crypto initialization is not a successful start.
-                    emproxyStarted = false
-                }
-            } else {
-                minimuxer.emproxy.setHandshakeClient(host: "10.7.0.1", port: minimuxer.gateway.servicePort, enabled: true)
-                await minimuxer.emproxy.retryHandshake()
+            loadedPairingSHA256 = validatedPairing.contentSHA256
+        } else if pairingChanged {
+            do {
+                try await minimuxer.core.reinitializePairingData(pairingFile: pairingContent)
+                loadedPairingSHA256 = validatedPairing.contentSHA256
+                await recordDiagnostic(
+                    succeeded: true,
+                    summary: "Pairing file hot-switched: \(Self.formatConnectionDiagnostic(protocolKind: validatedPairing.protocolKind, port: minimuxer.gateway.servicePort, bonjourPort: bonjourPort, detail: "id=\(validatedPairing.identifierPrefix)"))"
+                )
+            } catch {
+                started = false
+                loadedPairingSHA256 = nil
+                scanSessionVerified = false
+                throw LocalDeviceError.pairingInvalid(error.localizedDescription)
             }
-            await minimuxer.network.refreshEndpoint()
+        }
+
+        if validatedPairing.protocolKind == .rppairing, let firstPort = candidatePorts.first {
+            minimuxer.gateway.setPort(firstPort, for: .rppairing)
+        }
+        await minimuxer.network.refreshEndpoint()
+
+        var readiness: Result<Bool, MinimuxerError> = .failure(.notStarted("Minimuxer probe pending"))
+        var activePort = minimuxer.gateway.servicePort
+        var attemptedEMProxy = false
+
+        for (index, candidatePort) in candidatePorts.enumerated() {
+            if validatedPairing.protocolKind == .rppairing {
+                minimuxer.gateway.setPort(candidatePort, for: .rppairing)
+                if index > 0 {
+                    await minimuxer.network.refreshEndpoint()
+                }
+            }
+            activePort = minimuxer.gateway.servicePort
             readiness = await minimuxer.core.isReady(withNetworkCheck: true, withDDIMountCheck: false)
+
+            if case .failure(let error) = readiness, Self.shouldRetryEndpoint(error) {
+                attemptedEMProxy = true
+                if let initialDiag = await minimuxer.network.lastLocalVPNProbeDiagnostic {
+                    await recordDiagnostic(
+                        succeeded: false,
+                        summary: "Local VPN probe (initial): \(Self.formatConnectionDiagnostic(protocolKind: validatedPairing.protocolKind, port: activePort, bonjourPort: bonjourPort, detail: initialDiag.redactedSummary))"
+                    )
+                }
+                if !emproxyStarted {
+                    minimuxer.emproxy.setHandshakeClient(host: MinimuxerConstants.defaultLoopbackPeerIp, port: activePort, enabled: true)
+                    do {
+                        try await minimuxer.emproxy.start()
+                        emproxyStarted = true
+                    } catch {
+                        // A failed bind or crypto initialization is not a successful start.
+                        emproxyStarted = false
+                        await recordDiagnostic(
+                            succeeded: false,
+                            summary: "EMProxy start failed: \(Self.formatConnectionDiagnostic(protocolKind: validatedPairing.protocolKind, port: activePort, bonjourPort: bonjourPort, detail: error.localizedDescription))"
+                        )
+                    }
+                } else {
+                    minimuxer.emproxy.setHandshakeClient(host: MinimuxerConstants.defaultLoopbackPeerIp, port: activePort, enabled: true)
+                    await minimuxer.emproxy.retryHandshake()
+                }
+                await minimuxer.network.refreshEndpoint()
+                readiness = await minimuxer.core.isReady(withNetworkCheck: true, withDDIMountCheck: false)
+            }
+
+            if case .success = readiness {
+                break
+            }
+            if case .failure(let err) = readiness, !Self.shouldRetryEndpoint(err) {
+                break
+            }
         }
+
         if case .failure(let err) = readiness {
-            throw Self.connectionError(err)
+            scanSessionVerified = false
+            let phase = attemptedEMProxy ? "after EMProxy" : "final"
+            let probeDiag = await minimuxer.network.lastLocalVPNProbeDiagnostic
+            let probeDetail = probeDiag?.redactedSummary ?? err.description
+            await recordDiagnostic(
+                succeeded: false,
+                summary: "Local VPN probe (\(phase)): \(Self.formatConnectionDiagnostic(protocolKind: validatedPairing.protocolKind, port: activePort, bonjourPort: bonjourPort, candidates: candidatePorts, detail: probeDetail))"
+            )
+            throw Self.connectionError(err, probeDiagnostic: probeDiag)
         }
+
+        if attemptedEMProxy, let recoveredDiag = await minimuxer.network.lastLocalVPNProbeDiagnostic {
+            await recordDiagnostic(
+                succeeded: true,
+                summary: "Local VPN probe (recovered via EMProxy): \(Self.formatConnectionDiagnostic(protocolKind: validatedPairing.protocolKind, port: activePort, bonjourPort: bonjourPort, detail: recoveredDiag.redactedSummary))"
+            )
+        }
+
+        let udid = try await verifyAuthenticatedDeviceUDID(using: minimuxer)
+        await recordDiagnostic(
+            succeeded: true,
+            summary: "Device connection ready: \(Self.formatConnectionDiagnostic(protocolKind: validatedPairing.protocolKind, port: activePort, bonjourPort: bonjourPort, candidates: candidatePorts, detail: "id=\(validatedPairing.identifierPrefix)"))"
+        )
+        scanSessionVerified = true
+        return udid
+        #else
+        throw LocalDeviceError.deviceNotReady("Minimuxer is only available on iOS")
+        #endif
+    }
+
+    #if canImport(Minimuxer)
+    private func verifyAuthenticatedDeviceUDID(using minimuxer: Minimuxer) async throws -> String {
         guard let udid = try await minimuxer.core.fetchUDID(), !udid.isEmpty else {
             throw LocalDeviceError.udidUnavailable
         }
         // Query the authenticated device service rather than trusting only the synthetic muxer list.
         let actualUDID = try await minimuxer.gateway.getLockdownValue(key: "UniqueDeviceID")
-        guard let actualUDID, actualUDID.caseInsensitiveCompare(udid) == .orderedSame else {
+        guard let actualUDID, Self.udidsMatch(actualUDID, udid) else {
             throw LocalDeviceError.pairingInvalid("Device identity mismatch")
         }
-        return udid
-        #else
-        throw LocalDeviceError.deviceNotReady("Minimuxer is only available on iOS")
-        #endif
+        return actualUDID.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+    #endif
+
+    public nonisolated static func mapConnectionError(
+        kind: LocalDeviceConnectionFailureKind,
+        rawDescription: String,
+        probe: LocalVPNProbeSnapshot? = nil
+    ) -> LocalDeviceError {
+        switch kind {
+        case .noConnection:
+            return .networkUnavailable(rawDescription)
+        case .noVPN:
+            return .vpnDisconnected(rawDescription)
+        case .noDevice, .notReachable, .connect:
+            if probe?.isCellularLocalServiceRefused == true {
+                return .cellularLocalServiceUnavailable
+            }
+            return .endpointUnavailable(rawDescription)
+        case .invalidVPN, .muxerNotListening:
+            return .endpointUnavailable(rawDescription)
+        case .invalidPairing, .pairingNotLoaded:
+            return .pairingInvalid(rawDescription)
+        case .other:
+            return .deviceNotReady(rawDescription)
+        }
     }
 
     #if canImport(Minimuxer)
@@ -200,14 +455,33 @@ public actor LocalDeviceManager {
         }
     }
 
-    private nonisolated static func connectionError(_ error: MinimuxerError) -> LocalDeviceError {
+    private nonisolated static func connectionError(
+        _ error: MinimuxerError,
+        probeDiagnostic: LocalVPNProbeDiagnostic? = nil
+    ) -> LocalDeviceError {
+        let kind: LocalDeviceConnectionFailureKind
         switch error {
-        case .noConnection: .networkUnavailable(error.description)
-        case .noVPN: .vpnDisconnected(error.description)
-        case .noDevice, .notReachable, .invalidVPN, .connect, .muxerNotListening: .endpointUnavailable(error.description)
-        case .invalidPairing, .pairingNotLoaded: .pairingInvalid(error.description)
-        default: .deviceNotReady(error.description)
+        case .noConnection: kind = .noConnection
+        case .noVPN: kind = .noVPN
+        case .noDevice: kind = .noDevice
+        case .notReachable: kind = .notReachable
+        case .invalidVPN: kind = .invalidVPN
+        case .connect: kind = .connect
+        case .muxerNotListening: kind = .muxerNotListening
+        case .invalidPairing: kind = .invalidPairing
+        case .pairingNotLoaded: kind = .pairingNotLoaded
+        default: kind = .other
         }
+        let snapshot = probeDiagnostic.map {
+            LocalVPNProbeSnapshot(
+                usesCellular: $0.usesCellular,
+                usesWifi: $0.usesWifi,
+                usesWired: $0.usesWired,
+                hasIPv4UTun: $0.hasIPv4UTun,
+                probeErrnoCodes: $0.probeErrnoCodes
+            )
+        }
+        return mapConnectionError(kind: kind, rawDescription: error.description, probe: snapshot)
     }
     #endif
 
@@ -251,7 +525,7 @@ public actor LocalDeviceManager {
         certificateSHA256: String, deviceUDID: String
     ) -> Set<String> {
         Set(profiles.filter {
-            $0.teamID == teamID && $0.deviceUDIDs.contains(deviceUDID)
+            $0.teamID == teamID && Self.containsNormalizedUDID($0.deviceUDIDs, matching: deviceUDID)
                 && $0.certificateSHA256s.contains(certificateSHA256.lowercased())
         }.map(\.bundleID))
     }
@@ -386,7 +660,7 @@ public actor LocalDeviceManager {
         let now = Date()
         let matching = profiles.filter { profile in
             profile.teamID == teamID
-                && profile.deviceUDIDs.contains(deviceUDID)
+                && Self.containsNormalizedUDID(profile.deviceUDIDs, matching: deviceUDID)
                 && profile.certificateSHA256s.contains(certHash)
                 && profile.creationDate <= now.addingTimeInterval(300)
         }

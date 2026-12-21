@@ -37,14 +37,14 @@
    cd StrictRenewal-iOS
    ```
 2. **配置签名参数（切勿提交个人敏感信息）**：
-   复制 `Config/Signing.xcconfig.example` 为 `Config/Signing.xcconfig`（已在 `.gitignore` 中忽略），或通过 `xcodebuild` 命令行传入参数（公开默认 Bundle ID 为 `com.sanjstudio.strictrenewal`）：
+   复制 `Config/Signing.xcconfig.example` 为 `Config/Signing.xcconfig`（已在 `.gitignore` 中忽略），或通过 `xcodebuild` 命令行传入参数（公开默认 Bundle ID 为 `com.sanj.strictrenewal`）：
    ```bash
    xcodebuild -project StrictRenewal.xcodeproj \
      -scheme StrictRenewal \
      -configuration Release \
      -destination 'generic/platform=iOS' \
      SR_DEVELOPMENT_TEAM=YOUR_TEAM_ID \
-     SR_PRODUCT_BUNDLE_ID=com.sanjstudio.strictrenewal \
+     SR_PRODUCT_BUNDLE_ID=com.sanj.strictrenewal \
      SR_CODE_SIGN_STYLE=Automatic
    ```
 3. 通过 Xcode 或 `xcrun devicectl device install app` 安装至 iPhone。
@@ -66,7 +66,7 @@
 > - **WireGuard 实验选项**。在设置中导出 `StrictRenewal-Loopback.conf`，导入 WireGuard 并开启隧道，再返回 Strict Renewal。配置使用 Minimuxer 的公开测试密钥，端点为 `127.0.0.1:51820`。这些密钥仅供本机回环使用，切勿用于私人 VPN。
 > - **其他社区隧道工具**：如 **StikDebug**、**StosVPN**（可用性随 App Store 地区及审核策略变化，常见于 `SideStore` / `SideInstaller` / `iLoaderX` 生态），目前本仓库仅在 iOS 26.2 真机上完整验证过 **LocalDevVPN**。
 
-1. 打开 **设置** → **设备配对与 LocalDevVPN** → **导入配对文件 (.mobiledevicepairing)**，选择您的设备配对文件（工具会先校验 plist 结构再保存）。
+1. 打开 **设置** → **设备配对与 LocalDevVPN** → **导入配对文件**，选择 `.mobiledevicepairing`（Lockdown）或 `.rppairing`（RemotePairing）配对文件。工具会先校验文件结构再保存，支持运行期热切换与 `_remotepairing._tcp` Bonjour 端口自动发现。
 2. 确保本地回环隧道（如已安装的 **LocalDevVPN**）处于开启状态。
 3. 首次使用时，首页会展示「首次使用配置引导」清单（`.p12` 导入、配对文件导入、Apple Account 登录），全部就绪后自动隐藏。
 4. 当检测到本地隧道未连接时，可点击 **打开 LocalDevVPN** 开启隧道，切回 Strict Renewal 后会自动重新扫描本机设备。
@@ -87,7 +87,7 @@
 
 ## 已验证范围与已知限制
 
-- **0.8.7（0807）** 在 iOS 26.2 的 Wi-Fi 环境下通过了真机扫描验证，能过滤残留描述文件并将键盘扩展归入主应用。蜂窝网络下也会尝试检测隧道。纯蜂窝扫描和本版完整续签仍待真机验证。
+- **0.8.14（0814）**：包含 IPv4 `utun` 隧道口径对齐与纯蜂窝 `ECONNREFUSED` 友好提示、RemotePairing（`.rppairing`）与 Bonjour 端口自动发现及热切换、UDID 规范化匹配与按 Team 刷新快照/安全设备注册兜底、精简首页续签结果卡片、公开默认 Bundle ID 迁移至 `com.sanj.strictrenewal`，以及统一设置页文件选择器与 `.p12` 安全作用域立即预读。已在 iOS 26.2（Wi-Fi + LocalDevVPN）验证，且 30 项离线核心单测全部通过。
 - **此前版本在 iPhone 17 Pro Max（iOS 26.2）上的验证结果**
   - Apple Account SRP + 短信双重认证登录及冷启动会话复用（`client_info_sync` HTTP 200）。
   - 连续冷启动原开发签名身份安全复用。

@@ -214,9 +214,49 @@ final internal class NetworkObserverService: NetworkObserverAPI, @unchecked Send
         }
     }
 
-    // True when at least one `utun*` interface is active (userspace VPN — ex: wireguard).
+    // True when at least one IPv4 `utun*` interface is active (aligns with DeviceConnectionManager).
     var isUTunAvailable: Bool {
-        return NetworkIfaceScanner.scan(quiet: true).contains { $0.name.lowercased().hasPrefix("utun") }
+        return NetworkIfaceScanner.scan(quiet: true).contains { info in
+            guard let tunnel = info as? TunnelNetInfo else { return false }
+            return tunnel.tunnelType == .utun && !tunnel.interfaceAddresses.v4.isEmpty
+        }
+    }
+
+    var lastLocalVPNProbeDiagnostic: LocalVPNProbeDiagnostic? {
+        get async {
+            guard let diag = await connectionManager.lastProbeDiagnostic else { return nil }
+            let path = monitor.currentPath
+            let statusStr: String
+            switch path.status {
+            case .satisfied: statusStr = "satisfied"
+            case .unsatisfied: statusStr = "unsatisfied"
+            case .requiresConnection: statusStr = "requiresConnection"
+            @unknown default: statusStr = "unknown"
+            }
+            let usesWifi = path.usesInterfaceType(.wifi)
+            let usesCellular = path.usesInterfaceType(.cellular)
+            let usesWired = path.usesInterfaceType(.wiredEthernet)
+            var ifaceTypes: [String] = []
+            if usesWifi { ifaceTypes.append("wifi") }
+            if usesCellular { ifaceTypes.append("cellular") }
+            if usesWired { ifaceTypes.append("wired") }
+            if path.usesInterfaceType(.other) { ifaceTypes.append("other") }
+            let pathSummary = ifaceTypes.isEmpty ? statusStr : "\(statusStr)(\(ifaceTypes.joined(separator: "+")))"
+            return LocalVPNProbeDiagnostic(
+                pathStatus: pathSummary,
+                usesWifi: usesWifi,
+                usesCellular: usesCellular,
+                usesWired: usesWired,
+                hasIPv4UTun: diag.hasIPv4UTun,
+                servicePort: diag.servicePort,
+                timeoutMs: diag.timeoutMs,
+                utunInterfaces: diag.utunInterfaces,
+                candidatePeers: diag.candidatePeers,
+                probeResults: diag.probeResults,
+                probeErrnoCodes: diag.probeErrnoCodes,
+                selectedPeerIp: diag.selectedPeerIp
+            )
+        }
     }
 
     // True when at least one `ipsec*` interface is active (IKEv2/IPSec kernel VPN).

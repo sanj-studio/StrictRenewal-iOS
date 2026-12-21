@@ -365,7 +365,58 @@ public struct LocalInterfaceInfo: Hashable, Identifiable, Sendable {
     }
 }
 
-public protocol NetworkObserverAPI: AnyObject {
+public struct LocalVPNProbeDiagnostic: Equatable, Sendable {
+    public let pathStatus: String
+    public let usesWifi: Bool
+    public let usesCellular: Bool
+    public let usesWired: Bool
+    public let hasIPv4UTun: Bool
+    public let servicePort: UInt16
+    public let timeoutMs: Int
+    public let utunInterfaces: [String]
+    public let candidatePeers: [String]
+    public let probeResults: [String]
+    public let probeErrnoCodes: [Int32]
+    public let selectedPeerIp: String?
+
+    public init(
+        pathStatus: String,
+        usesWifi: Bool = false,
+        usesCellular: Bool = false,
+        usesWired: Bool = false,
+        hasIPv4UTun: Bool = false,
+        servicePort: UInt16,
+        timeoutMs: Int,
+        utunInterfaces: [String],
+        candidatePeers: [String],
+        probeResults: [String],
+        probeErrnoCodes: [Int32] = [],
+        selectedPeerIp: String?
+    ) {
+        self.pathStatus = pathStatus
+        self.usesWifi = usesWifi
+        self.usesCellular = usesCellular
+        self.usesWired = usesWired
+        self.hasIPv4UTun = hasIPv4UTun
+        self.servicePort = servicePort
+        self.timeoutMs = timeoutMs
+        self.utunInterfaces = utunInterfaces
+        self.candidatePeers = candidatePeers
+        self.probeResults = probeResults
+        self.probeErrnoCodes = probeErrnoCodes
+        self.selectedPeerIp = selectedPeerIp
+    }
+
+    public var redactedSummary: String {
+        let ifaces = utunInterfaces.isEmpty ? "none" : utunInterfaces.joined(separator: ",")
+        let candidates = candidatePeers.isEmpty ? "none" : candidatePeers.joined(separator: ",")
+        let probes = probeResults.isEmpty ? "none" : probeResults.joined(separator: ";")
+        let selected = selectedPeerIp ?? "nil"
+        return "path=\(pathStatus) port=\(servicePort) timeout=\(timeoutMs)ms utun=[\(ifaces)] candidates=[\(candidates)] probes=[\(probes)] selected=\(selected)"
+    }
+}
+
+public protocol NetworkObserverAPI: AnyObject, Sendable {
     var isWifiSatisfied: Bool { get }
     var isWiredSatisfied: Bool { get }
     var isUsbSatisfied: Bool { get }
@@ -375,6 +426,7 @@ public protocol NetworkObserverAPI: AnyObject {
 
     var pathPublisher: AnyPublisher<NWPath, Never> { get }
     var activeInterfaces: [LocalInterfaceInfo] { get }
+    var lastLocalVPNProbeDiagnostic: LocalVPNProbeDiagnostic? { get async }
 
     @discardableResult
     func start() async -> Bool
